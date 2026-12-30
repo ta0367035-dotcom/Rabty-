@@ -1,6 +1,12 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -19,6 +25,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material.icons.automirrored.outlined.Logout
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.credentials.CredentialManager
+import coil.compose.AsyncImage
+import com.example.BuildConfig
 import com.example.localization.AppLanguage
 import com.example.localization.RabtaStrings
 import com.example.ui.RabtaViewModel
@@ -30,23 +42,37 @@ fun SettingsScreen(
     viewModel: RabtaViewModel,
     language: AppLanguage
 ) {
+    val context = LocalContext.current
+    val credentialManager = remember(context) { CredentialManager.create(context) }
     val currentUser by viewModel.repository.currentUser.collectAsState()
+    val prefs by viewModel.repository.userPreferences.collectAsState()
     var showThemeDialog by remember { mutableStateOf(false) }
-    var showAboutDialog by remember { mutableStateOf(false) }
+    var showQrIdentityDialog by remember { mutableStateOf(false) }
+    var showSignOutDialog by remember { mutableStateOf(false) }
+    var showEditProfileDialog by remember { mutableStateOf(false) }
+    val adminAccessMessage by viewModel.adminAccessMessage.collectAsState()
+    LaunchedEffect(adminAccessMessage) {
+        adminAccessMessage?.let { message ->
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            viewModel.clearAdminAccessMessage()
+        }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 80.dp)
     ) {
-        // User Profile Header
+        // Clickable User Profile Header
         item {
             Card(
+                onClick = { showEditProfileDialog = true },
                 shape = RoundedCornerShape(16.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 elevation = CardDefaults.cardElevation(2.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(16.dp)
+                    .testTag("settings_profile_card")
             ) {
                 Row(
                     modifier = Modifier
@@ -61,12 +87,21 @@ fun SettingsScreen(
                             .background(RabtaGreenPrimary),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = currentUser.name.take(2).uppercase(),
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
-                        )
+                        if (currentUser.avatarUrl.isNotBlank()) {
+                            AsyncImage(
+                                model = currentUser.avatarUrl,
+                                contentDescription = "User profile photo",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Text(
+                                text = currentUser.name.take(2).uppercase(),
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                        }
                     }
 
                     Spacer(modifier = Modifier.width(16.dp))
@@ -79,7 +114,7 @@ fun SettingsScreen(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = currentUser.phoneNumber,
+                            text = currentUser.phoneNumber.ifBlank { "Phone Verified • Tap to edit profile" },
                             fontSize = 14.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -87,175 +122,213 @@ fun SettingsScreen(
                         Text(
                             text = currentUser.statusBio,
                             fontSize = 13.sp,
-                            color = RabtaGold
+                            color = RabtaGoldDark
                         )
                     }
 
-                    IconButton(onClick = { }) {
-                        Icon(Icons.Default.QrCode, contentDescription = "QR Code", tint = RabtaGreenPrimary)
+                    IconButton(
+                        onClick = { showEditProfileDialog = true },
+                        modifier = Modifier.testTag("btn_edit_profile")
+                    ) {
+                        Icon(Icons.Default.Edit, contentDescription = "Edit Profile", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+
+                    IconButton(
+                        onClick = { showQrIdentityDialog = true },
+                        modifier = Modifier.testTag("btn_qr_identity")
+                    ) {
+                        Icon(Icons.Default.QrCode, contentDescription = "Show Rabta Identity QR", tint = RabtaGreenPrimary)
                     }
                 }
             }
         }
 
-        // Section: VIP Admin Console
-        item {
-            SettingsCategoryHeader(title = "VIP Administration")
-            SettingsItemRow(
-                icon = Icons.Outlined.AdminPanelSettings,
-                iconColor = RabtaGold,
-                title = "Admin Dashboard",
-                subtitle = "User approval queue, platform metrics, support tickets",
-                onClick = { viewModel.navigateTo(Screen.ADMIN_DASHBOARD) }
-            )
-        }
-
-        // Section: Account & Security
+        // Account & Privacy
         item {
             SettingsCategoryHeader(title = "Account & Privacy")
             SettingsItemRow(
                 icon = Icons.Outlined.Key,
                 iconColor = RabtaGreenPrimary,
-                title = "Account & Security",
-                subtitle = "Security notifications, two-step verification, change number",
-                onClick = { }
+                title = RabtaStrings.get("account", language),
+                subtitle = "Two-step PIN (${if (prefs.twoStepEnabled) "On" else "Off"}), change number, security alerts",
+                testTag = "settings_account_security",
+                onClick = { viewModel.navigateTo(Screen.ACCOUNT_SECURITY) }
             )
             SettingsItemRow(
                 icon = Icons.Outlined.Lock,
                 iconColor = RabtaGreenPrimary,
-                title = "Privacy & Encryption",
-                subtitle = "End-to-end encryption keys, disappearing messages",
-                onClick = { }
+                title = RabtaStrings.get("privacy", language),
+                subtitle = "Read receipts, last seen, blocked contacts, disappearing chats",
+                testTag = "settings_privacy",
+                onClick = { viewModel.navigateTo(Screen.PRIVACY_SETTINGS) }
             )
             SettingsItemRow(
                 icon = Icons.Outlined.Devices,
                 iconColor = RabtaGreenPrimary,
                 title = "Linked Devices",
-                subtitle = "Link Rabta Web and Desktop applications via QR code",
-                onClick = { }
+                subtitle = "Manage your linked devices",
+                testTag = "settings_linked_devices",
+                onClick = { viewModel.navigateTo(Screen.LINKED_DEVICES) }
             )
         }
 
-        // Section: Data & Backup
+        // Chats & Storage
         item {
             SettingsCategoryHeader(title = "Chats & Storage")
             SettingsItemRow(
+                icon = Icons.Outlined.StarOutline,
+                iconColor = RabtaGoldDark,
+                title = RabtaStrings.get("starred_messages", language),
+                subtitle = "Bookmarked important messages across all chats",
+                testTag = "settings_starred",
+                onClick = { viewModel.navigateTo(Screen.STARRED_MESSAGES) }
+            )
+            SettingsItemRow(
+                icon = Icons.Outlined.Archive,
+                iconColor = RabtaGreenPrimary,
+                title = RabtaStrings.get("archived", language),
+                subtitle = "View and restore archived conversations",
+                testTag = "settings_archived",
+                onClick = { viewModel.navigateTo(Screen.ARCHIVED_CHATS) }
+            )
+            SettingsItemRow(
                 icon = Icons.Outlined.CloudUpload,
                 iconColor = Color(0xFF2563EB),
-                title = "Backup & Restore",
-                subtitle = "Google Drive cloud backup, automatic encrypted backups",
+                title = RabtaStrings.get("backup_restore", language),
+                subtitle = "AES-256-GCM encrypted backup & restore",
+                testTag = "settings_backup",
                 onClick = { viewModel.navigateTo(Screen.BACKUP_RESTORE) }
             )
             SettingsItemRow(
                 icon = Icons.Outlined.Storage,
                 iconColor = RabtaGreenPrimary,
                 title = "Storage & Data",
-                subtitle = "Network usage, auto-download settings, SIM data saver",
-                onClick = { }
+                subtitle = "Media visibility, SQLite database & cache cleanup",
+                testTag = "settings_storage",
+                onClick = { viewModel.navigateTo(Screen.STORAGE_SETTINGS) }
             )
             SettingsItemRow(
                 icon = Icons.Outlined.Notifications,
                 iconColor = RabtaGreenPrimary,
-                title = "Notifications",
-                subtitle = "Message, group & incoming call ringtones, high priority",
-                onClick = { }
+                title = RabtaStrings.get("notifications", language),
+                subtitle = "Message, group, call & security alerts",
+                testTag = "settings_notifications",
+                onClick = { viewModel.navigateTo(Screen.NOTIFICATIONS_SETTINGS) }
             )
         }
 
-        // Section: App Preferences
+        // Preferences
         item {
             SettingsCategoryHeader(title = "Preferences")
             SettingsItemRow(
                 icon = Icons.Outlined.Language,
                 iconColor = RabtaGreenPrimary,
-                title = "App Language",
+                title = RabtaStrings.get("language", language),
                 subtitle = "${language.displayName} (${language.nativeName})",
+                testTag = "settings_language",
                 onClick = { viewModel.navigateTo(Screen.LANGUAGE_SETTINGS) }
             )
             SettingsItemRow(
                 icon = Icons.Outlined.DarkMode,
                 iconColor = RabtaGreenPrimary,
-                title = "Appearance",
-                subtitle = "Theme mode (Light, Dark, System Default)",
+                title = RabtaStrings.get("theme_mode", language),
+                subtitle = "System Default, Light Mode, or Dark Mode",
+                testTag = "settings_theme",
                 onClick = { showThemeDialog = true }
             )
         }
 
-        // Section: Support & Info
+        // Support & About
         item {
             SettingsCategoryHeader(title = "Support & Legal")
             SettingsItemRow(
                 icon = Icons.Outlined.HelpOutline,
                 iconColor = RabtaSimAmber,
-                title = "Help & Customer Support",
-                subtitle = "Submit issue tickets, contact support, FAQs",
+                title = RabtaStrings.get("support", language),
+                subtitle = "Submit and track customer support tickets",
+                testTag = "settings_support",
                 onClick = { viewModel.navigateTo(Screen.SUPPORT) }
+            )
+            SettingsItemRow(
+                icon = Icons.Outlined.Policy,
+                iconColor = RabtaGreenPrimary,
+                title = "${RabtaStrings.get("terms_conditions", language)} & Privacy",
+                subtitle = "Accepted ${prefs.termsAcceptedVersion.ifBlank { com.example.data.RabtaRepository.TERMS_VERSION }} • Permissions & encryption",
+                testTag = "settings_terms_privacy",
+                onClick = { viewModel.navigateTo(Screen.TERMS_PRIVACY) }
             )
             SettingsItemRow(
                 icon = Icons.Outlined.Info,
                 iconColor = RabtaGreenPrimary,
-                title = "About Rabta",
-                subtitle = "Version 1.0.0 (Global Edition) • Connect Everyone Everywhere",
-                onClick = { showAboutDialog = true }
+                title = RabtaStrings.get("about_rabta", language),
+                subtitle = "v${BuildConfig.VERSION_NAME} • Connect Everyone, Everywhere",
+                testTag = "settings_about",
+                onClick = { viewModel.navigateTo(Screen.ABOUT) }
+            )
+            // Admin access is decided by the server (admins/{uid} in
+            // Firestore). Tapping checks with the server; a non-admin
+            // account simply gets told so. No admin password exists.
+            SettingsItemRow(
+                icon = Icons.Outlined.AdminPanelSettings,
+                iconColor = RabtaGreenPrimary,
+                title = "Admin Console",
+                subtitle = if (currentUser.isAdmin) {
+                    "Verified admin account"
+                } else {
+                    "Only for verified admin accounts"
+                },
+                testTag = "settings_admin_console",
+                onClick = { viewModel.openAdminConsoleIfVerified() }
             )
             SettingsItemRow(
-                icon = Icons.Outlined.DeleteOutline,
+                icon = Icons.AutoMirrored.Outlined.Logout,
                 iconColor = RabtaCallRed,
-                title = "Delete My Account",
-                subtitle = "Permanently remove your account, chats and encryption keys",
-                onClick = { }
+                title = "Sign Out",
+                subtitle = "Sign out and return to Rabta login screen",
+                testTag = "settings_sign_out",
+                onClick = { showSignOutDialog = true }
             )
         }
     }
 
-    // Appearance Dialog
+    if (showSignOutDialog) {
+        AlertDialog(
+            onDismissRequest = { showSignOutDialog = false },
+            title = { Text("Sign Out of Rabta?", fontWeight = FontWeight.Bold) },
+            text = { Text("Your local chats remain encrypted on this device, and you will need to verify again to access private screens.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showSignOutDialog = false
+                        viewModel.signOutUser(credentialManager)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = RabtaCallRed)
+                ) { Text("Sign Out") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSignOutDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
     if (showThemeDialog) {
+        val currentDark by viewModel.repository.isDarkTheme.collectAsState()
         AlertDialog(
             onDismissRequest = { showThemeDialog = false },
-            title = { Text("Choose Appearance", fontWeight = FontWeight.Bold) },
+            title = { Text("Display & Theme", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                viewModel.repository.setThemeMode(null)
-                                showThemeDialog = false
-                            }
-                            .padding(vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(selected = viewModel.repository.isDarkTheme.collectAsState().value == null, onClick = null)
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text("System Default")
+                    ThemeOptionRow("System Default", currentDark == null) {
+                        viewModel.repository.setThemeMode(null)
+                        showThemeDialog = false
                     }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                viewModel.repository.setThemeMode(false)
-                                showThemeDialog = false
-                            }
-                            .padding(vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(selected = viewModel.repository.isDarkTheme.collectAsState().value == false, onClick = null)
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text("Light Mode")
+                    ThemeOptionRow("Light Mode (Clean White)", currentDark == false) {
+                        viewModel.repository.setThemeMode(false)
+                        showThemeDialog = false
                     }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                viewModel.repository.setThemeMode(true)
-                                showThemeDialog = false
-                            }
-                            .padding(vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(selected = viewModel.repository.isDarkTheme.collectAsState().value == true, onClick = null)
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text("Dark Mode")
+                    ThemeOptionRow("Dark Mode", currentDark == true) {
+                        viewModel.repository.setThemeMode(true)
+                        showThemeDialog = false
                     }
                 }
             },
@@ -265,35 +338,141 @@ fun SettingsScreen(
         )
     }
 
-    // About Rabta Dialog
-    if (showAboutDialog) {
-        AlertDialog(
-            onDismissRequest = { showAboutDialog = false },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("🇵🇰", fontSize = 24.sp)
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text("RABTA (رابطہ)", fontWeight = FontWeight.Bold)
-                }
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(text = "Connect Everyone, Everywhere.", fontWeight = FontWeight.SemiBold, color = RabtaGreenPrimary)
-                    Text(text = "ہر وقت، ہر جگہ، آپ کے ساتھ", color = RabtaGold, fontWeight = FontWeight.Medium)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "RABTA is an independently developed, world-class communication platform providing end-to-end encrypted messaging, crystal-clear audio & video calls, status updates, native cellular SIM Calling, and cloud backup.",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+    if (showEditProfileDialog) {
+        var editedName by remember(currentUser.name) { mutableStateOf(currentUser.name) }
+        var editedBio by remember(currentUser.statusBio) { mutableStateOf(currentUser.statusBio) }
+        var editedPhoto by remember(currentUser.avatarUrl) { mutableStateOf(currentUser.avatarUrl) }
+
+        val profilePhotoPicker = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.PickVisualMedia()
+        ) { uri ->
+            if (uri != null) {
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
                     )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(text = "Version: 1.0.0 VIP Release\nBuilt with modern Jetpack Compose & Kotlin.", fontSize = 12.sp)
+                }
+                editedPhoto = uri.toString()
+            }
+        }
+
+        AlertDialog(
+            onDismissRequest = { showEditProfileDialog = false },
+            title = { Text("Edit Profile", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(84.dp)
+                            .clip(CircleShape)
+                            .background(RabtaGreenPrimary.copy(alpha = 0.14f))
+                            .border(2.dp, RabtaGold, CircleShape)
+                            .clickable {
+                                profilePhotoPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (editedPhoto.isNotBlank()) {
+                            AsyncImage(
+                                model = editedPhoto,
+                                contentDescription = "Profile photo",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Icon(Icons.Default.CameraAlt, contentDescription = "Pick photo", tint = RabtaGreenPrimary, modifier = Modifier.size(30.dp))
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = {
+                            profilePhotoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        }) {
+                            Text(if (editedPhoto.isBlank()) "Add Photo" else "Change Photo", fontSize = 12.sp)
+                        }
+                        if (editedPhoto.isNotBlank()) {
+                            TextButton(onClick = { editedPhoto = "" }) {
+                                Text("Remove", fontSize = 12.sp, color = RabtaCallRed)
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = editedName,
+                        onValueChange = { editedName = it },
+                        label = { Text("Display Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("edit_profile_name_input")
+                    )
+                    OutlinedTextField(
+                        value = editedBio,
+                        onValueChange = { editedBio = it },
+                        label = { Text("About / Status Bio") },
+                        maxLines = 2,
+                        modifier = Modifier.fillMaxWidth().testTag("edit_profile_bio_input")
+                    )
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showAboutDialog = false }) { Text("OK") }
+                Button(
+                    enabled = editedName.isNotBlank(),
+                    onClick = {
+                        viewModel.updateUserProfileDetails(editedName, editedBio, editedPhoto)
+                        showEditProfileDialog = false
+                        Toast.makeText(context, "Profile updated", Toast.LENGTH_SHORT).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = RabtaGreenPrimary),
+                    modifier = Modifier.testTag("btn_save_edited_profile")
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditProfileDialog = false }) { Text("Cancel") }
             }
         )
+    }
+
+    if (showQrIdentityDialog) {
+        val fingerprint = remember { viewModel.repository.getDeviceKeyFingerprint() }
+        AlertDialog(
+            onDismissRequest = { showQrIdentityDialog = false },
+            title = { Text("Rabta Device Identity", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${currentUser.name} (${currentUser.phoneNumber})", fontWeight = FontWeight.SemiBold)
+                    Text("Public Identity Fingerprint:", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Text(fingerprint, modifier = Modifier.padding(10.dp), fontWeight = FontWeight.Bold)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showQrIdentityDialog = false }) { Text("Done") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun ThemeOptionRow(label: String, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        RadioButton(selected = selected, onClick = null)
+        Spacer(modifier = Modifier.width(10.dp))
+        Text(label)
     }
 }
 
@@ -314,11 +493,13 @@ fun SettingsItemRow(
     iconColor: Color,
     title: String,
     subtitle: String,
+    testTag: String = "",
     onClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (testTag.isNotEmpty()) Modifier.testTag(testTag) else Modifier)
             .clickable(onClick = onClick)
             .padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically

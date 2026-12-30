@@ -6,8 +6,7 @@
    See https://developer.android.com/about/versions/12/backup-restore
 -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <!-- Wrapped device identity key: useless without this phone's
+         Android KeyStore entry and must never be copied elsewhere. -->
+    <exclude domain="sharedpref" path="rabta_device_keys.xml"/>
 </full-backup-content>

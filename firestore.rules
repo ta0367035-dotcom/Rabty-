@@ -1,0 +1,509 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Real server-side admin: a person is an admin only if an active
+    // admins/{uid} document exists. Those documents can be created only by
+    // an existing admin (or directly in the Firebase console for the very
+    // first admin) - never by the user themselves, and there is no admin
+    // password or admin email anywhere in the app.
+    function isAdmin() {
+      return isSignedIn() &&
+             exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+             get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true;
+    }
+
+    function isValidUserProfile(data) {
+      return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             data.phoneNumber is string && data.phoneNumber.size() <= 32 &&
+             data.countryCode is string && data.countryCode.size() >= 2 && data.countryCode.size() <= 8 &&
+             data.onboardingCompleted is bool &&
+             data.backupConfigured is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 120)) &&
+             (!('photoUri' in data) || (data.photoUri is string && data.photoUri.size() <= 500)) &&
+             (!('statusBio' in data) || (data.statusBio is string && data.statusBio.size() <= 200)) &&
+             (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() <= 1024)) &&
+             (!('profilePhotoVisibility' in data) || data.profilePhotoVisibility in ['EVERYONE', 'MY_CONTACTS', 'NOBODY']) &&
+             (!('lastSeenVisibility' in data) || data.lastSeenVisibility in ['EVERYONE', 'MY_CONTACTS', 'NOBODY']) &&
+             (!('statusPrivacyScope' in data) || data.statusPrivacyScope in ['EVERYONE', 'MY_CONTACTS', 'NOBODY']) &&
+             (!('accountStatus' in data) || data.accountStatus in ['APPROVED', 'SUSPENDED', 'REJECTED']);
+    }
+
+    // Owner-only user profile and onboarding status. A verified admin may
+    // list/read profiles (who is using Rabta) and change only accountStatus
+    // (approve/suspend/reject); admins get NO access to chats or messages.
+    match /users/{userId} {
+      allow get: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().uid == request.auth.uid &&
+                       incoming().keys().hasAll([
+                         'uid', 'displayName', 'phoneNumber', 'countryCode',
+                         'onboardingCompleted', 'backupConfigured', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'uid', 'displayName', 'phoneNumber', 'countryCode',
+                         'email', 'photoUri', 'statusBio', 'fcmToken',
+                         'profilePhotoVisibility', 'lastSeenVisibility', 'statusPrivacyScope',
+                         'onboardingCompleted', 'backupConfigured', 'createdAt', 'updatedAt'
+                       ]) &&
+                       // A new user can never create themselves as approved-by-admin
+                       // state other than the default; accountStatus is admin-written.
+                       !('accountStatus' in incoming()) &&
+                       isValidUserProfile(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming()) &&
+                       incoming().uid == existing().uid &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         (request.auth.uid == userId &&
+                          incoming().diff(existing()).affectedKeys().hasOnly([
+                            'displayName', 'phoneNumber', 'countryCode',
+                            'email', 'photoUri', 'statusBio', 'fcmToken',
+                            'profilePhotoVisibility', 'lastSeenVisibility', 'statusPrivacyScope',
+                            'onboardingCompleted', 'backupConfigured', 'updatedAt'
+                          ])) ||
+                         // Admin may change only the account status, nothing else.
+                         (isAdmin() &&
+                          incoming().diff(existing()).affectedKeys().hasOnly([
+                            'accountStatus', 'updatedAt'
+                          ]))
+                       );
+
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    function isValidPhoneHash(hash) {
+      return hash is string && hash.matches('^[a-f0-9]{64}$');
+    }
+
+    function isValidDirectoryEntry(data, hash) {
+      return data.keys().hasAll(['uid', 'phoneHash', 'displayName', 'updatedAt']) &&
+             data.keys().hasOnly(['uid', 'phoneHash', 'displayName', 'photoUri', 'statusBio',
+                                  'profilePhotoVisibility', 'lastSeenVisibility', 'updatedAt']) &&
+             data.uid is string && data.uid == request.auth.uid &&
+             data.phoneHash is string && data.phoneHash == hash &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time &&
+             // photoUri is either a web URL or a small inline JPEG thumbnail
+             // (data URI, no paid storage); capped so the directory stays light.
+             (!('photoUri' in data) || (data.photoUri is string && data.photoUri.size() <= 40000)) &&
+             (!('statusBio' in data) || (data.statusBio is string && data.statusBio.size() <= 200)) &&
+             (!('profilePhotoVisibility' in data) || data.profilePhotoVisibility in ['EVERYONE', 'MY_CONTACTS', 'NOBODY']) &&
+             (!('lastSeenVisibility' in data) || data.lastSeenVisibility in ['EVERYONE', 'MY_CONTACTS', 'NOBODY']);
+    }
+
+    // Privacy-preserving SHA-256 phone hash lookup directory (listing strictly blocked).
+    // This entry is what other users see: displayName, statusBio and the
+    // profile photoUri. Privacy is enforced here, not only in the app: when
+    // profilePhotoVisibility is NOBODY the photoUri must be empty, so no
+    // other phone can ever fetch the photo. MY_CONTACTS is enforced by the
+    // viewing app (the owner's contact list is never uploaded); a directory
+    // lookup already requires knowing the person's phone number.
+    match /rabta_directory/{phoneHash} {
+      allow get: if isSignedIn() && isValidPhoneHash(phoneHash);
+      allow list: if false;
+      allow create, update: if isSignedIn() &&
+                               isValidPhoneHash(phoneHash) &&
+                               isValidDirectoryEntry(incoming(), phoneHash) &&
+                               (!('profilePhotoVisibility' in incoming()) ||
+                                incoming().profilePhotoVisibility != 'NOBODY' ||
+                                !('photoUri' in incoming()) ||
+                                incoming().photoUri == '');
+      allow delete: if isSignedIn() &&
+                       isValidPhoneHash(phoneHash) &&
+                       existing().uid == request.auth.uid;
+    }
+
+    function isValidChatThread(data, chatId) {
+      return data.keys().hasAll([
+               'chatId', 'title', 'type', 'participantUids',
+               'createdBy', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'chatId', 'title', 'type', 'participantUids', 'participantNames',
+               'lastMessage', 'lastMessageTime', 'lastMessageEpoch',
+               'createdBy', 'disappearingSeconds', 'createdAt', 'updatedAt'
+             ]) &&
+             data.chatId is string && data.chatId == chatId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+             data.type in ['DIRECT', 'GROUP'] &&
+             data.participantUids is list &&
+             data.participantUids.size() >= 1 && data.participantUids.size() <= 50 &&
+             data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time &&
+             (!('participantNames' in data) || data.participantNames is map) &&
+             (!('lastMessage' in data) || (data.lastMessage is string && data.lastMessage.size() <= 2000)) &&
+             (!('lastMessageTime' in data) || (data.lastMessageTime is string && data.lastMessageTime.size() <= 64)) &&
+             (!('lastMessageEpoch' in data) || (data.lastMessageEpoch is int || data.lastMessageEpoch is float)) &&
+             (!('disappearingSeconds' in data) || (data.disappearingSeconds is int && data.disappearingSeconds >= 0));
+    }
+
+    function isChatMember(chatId) {
+      return exists(/databases/$(database)/documents/chats/$(chatId)) &&
+             request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participantUids;
+    }
+
+    function isValidChatMessage(data, chatId, messageId) {
+      return data.keys().hasAll([
+               'messageId', 'chatId', 'senderId', 'senderName',
+               'content', 'type', 'deliveryStatus',
+               'participantUids', 'clientTimestampEpoch', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'messageId', 'chatId', 'senderId', 'senderName', 'receiverId',
+               'content', 'encryptedPayloadJson', 'timestampLabel', 'clientTimestampEpoch',
+               'type', 'deliveryStatus', 'mediaUrl', 'voiceDurationSeconds',
+               'reaction', 'replyToMessageId', 'replyToSnippet',
+               'expiresAtEpoch', 'editedAtEpoch', 'mediaMimeType', 'mediaSizeBytes',
+               'participantUids', 'deliveredByUids', 'readByUids', 'createdAt', 'updatedAt'
+             ]) &&
+             data.messageId is string && data.messageId == messageId &&
+             data.chatId is string && data.chatId == chatId &&
+             data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
+             data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80 &&
+             data.content is string && data.content.size() <= 10000 &&
+             data.type in ['TEXT', 'VOICE', 'IMAGE', 'VIDEO', 'DOCUMENT', 'LOCATION', 'CONTACT', 'POLL'] &&
+             data.deliveryStatus in ['SENDING', 'SENT', 'DELIVERED', 'READ'] &&
+             data.participantUids is list &&
+             data.participantUids.size() >= 1 && data.participantUids.size() <= 50 &&
+             (data.clientTimestampEpoch is int || data.clientTimestampEpoch is float) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time &&
+             (!('receiverId' in data) || (data.receiverId is string && data.receiverId.size() <= 128)) &&
+             (!('encryptedPayloadJson' in data) || (data.encryptedPayloadJson is string && data.encryptedPayloadJson.size() <= 65536)) &&
+             (!('timestampLabel' in data) || (data.timestampLabel is string && data.timestampLabel.size() <= 64)) &&
+             (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 1000)) &&
+             (!('voiceDurationSeconds' in data) || (data.voiceDurationSeconds is int && data.voiceDurationSeconds >= 0 && data.voiceDurationSeconds <= 7200)) &&
+             (!('reaction' in data) || (data.reaction is string && data.reaction.size() <= 32)) &&
+             (!('replyToMessageId' in data) || (data.replyToMessageId is string && data.replyToMessageId.size() <= 128)) &&
+             (!('replyToSnippet' in data) || (data.replyToSnippet is string && data.replyToSnippet.size() <= 500)) &&
+             (!('expiresAtEpoch' in data) || (data.expiresAtEpoch is int || data.expiresAtEpoch is float)) &&
+             (!('editedAtEpoch' in data) || (data.editedAtEpoch is int || data.editedAtEpoch is float)) &&
+             (!('mediaMimeType' in data) || (data.mediaMimeType is string && data.mediaMimeType.size() <= 128)) &&
+             (!('mediaSizeBytes' in data) || (data.mediaSizeBytes is int && data.mediaSizeBytes >= 0)) &&
+             (!('deliveredByUids' in data) || (data.deliveredByUids is list && data.deliveredByUids.size() <= 50)) &&
+             (!('readByUids' in data) || (data.readByUids is list && data.readByUids.size() <= 50));
+    }
+
+    // Participant-scoped chat threads & synchronized messages
+    match /chats/{chatId} {
+      allow get: if isSignedIn() &&
+                    isValidId(chatId) &&
+                    (resource == null || request.auth.uid in existing().participantUids);
+
+      allow list: if isSignedIn() &&
+                     request.auth.uid in existing().participantUids;
+
+      allow create: if isSignedIn() &&
+                       isValidId(chatId) &&
+                       incoming().createdBy == request.auth.uid &&
+                       request.auth.uid in incoming().participantUids &&
+                       isValidChatThread(incoming(), chatId);
+
+      // Group membership changes: only the group creator may add/remove
+      // other members; any member may leave by removing only themselves.
+      // Direct chats can never change participants, and a thread's type
+      // can never change (so a direct chat cannot become a "group").
+      allow update: if isSignedIn() &&
+                       isValidId(chatId) &&
+                       request.auth.uid in existing().participantUids &&
+                       isValidChatThread(incoming(), chatId) &&
+                       incoming().chatId == existing().chatId &&
+                       incoming().type == existing().type &&
+                       incoming().createdBy == existing().createdBy &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'title', 'lastMessage', 'lastMessageTime', 'lastMessageEpoch',
+                         'disappearingSeconds', 'participantUids', 'participantNames', 'updatedAt'
+                       ]) &&
+                       (
+                         incoming().participantUids == existing().participantUids ||
+                         (existing().type == 'GROUP' &&
+                          existing().createdBy == request.auth.uid &&
+                          request.auth.uid in incoming().participantUids) ||
+                         (existing().type == 'GROUP' &&
+                          !(request.auth.uid in incoming().participantUids) &&
+                          incoming().participantUids.size() == existing().participantUids.size() - 1 &&
+                          existing().participantUids.hasAll(incoming().participantUids))
+                       );
+
+      allow delete: if isSignedIn() &&
+                       isValidId(chatId) &&
+                       (existing().createdBy == request.auth.uid ||
+                        (existing().participantUids.size() == 1 &&
+                         request.auth.uid in existing().participantUids));
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn() &&
+                      isValidId(chatId) &&
+                      isValidId(messageId) &&
+                      isChatMember(chatId) &&
+                      (resource == null || request.auth.uid in existing().participantUids);
+
+        allow list: if isSignedIn() &&
+                       isValidId(chatId) &&
+                       request.auth.uid in existing().participantUids &&
+                       isChatMember(chatId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(chatId) &&
+                         isValidId(messageId) &&
+                         isChatMember(chatId) &&
+                         incoming().senderId == request.auth.uid &&
+                         request.auth.uid in incoming().participantUids &&
+                         incoming().participantUids == get(/databases/$(database)/documents/chats/$(chatId)).data.participantUids &&
+                         // A message with a ciphertext envelope must not
+                         // also carry readable text (content stays empty).
+                         (!('encryptedPayloadJson' in incoming()) ||
+                          incoming().content.size() == 0) &&
+                         isValidChatMessage(incoming(), chatId, messageId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(chatId) &&
+                         isValidId(messageId) &&
+                         isChatMember(chatId) &&
+                         request.auth.uid in existing().participantUids &&
+                         isValidChatMessage(incoming(), chatId, messageId) &&
+                         incoming().messageId == existing().messageId &&
+                         incoming().chatId == existing().chatId &&
+                         incoming().senderId == existing().senderId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().participantUids == existing().participantUids &&
+                         (
+                           (existing().senderId == request.auth.uid &&
+                            incoming().diff(existing()).affectedKeys().hasOnly([
+                              'content', 'encryptedPayloadJson', 'editedAtEpoch',
+                              'deliveryStatus', 'deliveredByUids', 'readByUids',
+                              'reaction', 'updatedAt'
+                            ])) ||
+                           (existing().senderId != request.auth.uid &&
+                            incoming().diff(existing()).affectedKeys().hasOnly([
+                              'deliveryStatus', 'deliveredByUids', 'readByUids',
+                              'reaction', 'updatedAt'
+                            ]))
+                         );
+
+        allow delete: if isSignedIn() &&
+                         isValidId(chatId) &&
+                         isValidId(messageId) &&
+                         existing().senderId == request.auth.uid &&
+                         isChatMember(chatId);
+      }
+    }
+
+    // Device identity PUBLIC keys: peers read them to encrypt messages to
+    // that device. Only the owner can write/delete their own key, listing
+    // the collection is blocked, and no private key material is allowed
+    // (exact field list). The server cannot verify a key really belongs
+    // to the device; that needs an in-app verification step later.
+    match /public_keys/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if false;
+      allow create, update: if isSignedIn() &&
+                               isValidId(userId) &&
+                               request.auth.uid == userId &&
+                               incoming().keys().hasAll([
+                                 'uid', 'identityPublicKey', 'keyVersion', 'updatedAt'
+                               ]) &&
+                               incoming().keys().hasOnly([
+                                 'uid', 'identityPublicKey', 'keyVersion', 'updatedAt'
+                               ]) &&
+                               incoming().uid == request.auth.uid &&
+                               incoming().identityPublicKey is string &&
+                               incoming().identityPublicKey.size() >= 50 &&
+                               incoming().identityPublicKey.size() <= 500 &&
+                               incoming().keyVersion is int &&
+                               incoming().updatedAt is timestamp &&
+                               incoming().updatedAt <= request.time;
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // Push outbox for the free FCM sender worker (FCM-FREE-SERVER.md).
+    // Clients may only CREATE a pending job for another participant of a
+    // chat they belong to. Clients can never read/list/update/delete jobs;
+    // the worker uses the Firebase Admin SDK (bypasses rules) with a
+    // service-account secret kept outside the app and outside this repo.
+    // Jobs carry no message content.
+    match /push_jobs/{jobId} {
+      allow get, list, update, delete: if false;
+      allow create: if isSignedIn() &&
+                       isValidId(jobId) &&
+                       incoming().keys().hasAll([
+                         'senderId', 'recipientUid', 'chatId', 'senderName',
+                         'chatType', 'status', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'senderId', 'recipientUid', 'chatId', 'senderName',
+                         'chatType', 'status', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().senderId == request.auth.uid &&
+                       incoming().recipientUid is string &&
+                       incoming().recipientUid.size() >= 1 &&
+                       incoming().recipientUid.size() <= 128 &&
+                       incoming().recipientUid != request.auth.uid &&
+                       incoming().chatId is string && isValidId(incoming().chatId) &&
+                       incoming().senderName is string &&
+                       incoming().senderName.size() >= 1 &&
+                       incoming().senderName.size() <= 80 &&
+                       incoming().chatType in ['DIRECT', 'GROUP'] &&
+                       incoming().status == 'pending' &&
+                       incoming().createdAt is timestamp &&
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       exists(/databases/$(database)/documents/chats/$(incoming().chatId)) &&
+                       request.auth.uid in get(/databases/$(database)/documents/chats/$(incoming().chatId)).data.participantUids &&
+                       incoming().recipientUid in get(/databases/$(database)/documents/chats/$(incoming().chatId)).data.participantUids;
+    }
+
+    // 24-hour status updates: explicit audience + EVERYONE visibility,
+    // viewer receipts recorded by viewers, owner-only delete.
+    function isValidStatus(data, statusId) {
+      return data.keys().hasAll([
+               'statusId', 'ownerUid', 'ownerName', 'textContent', 'backgroundHex',
+               'createdAtEpoch', 'expiresAtEpoch', 'visibility', 'audienceUids',
+               'viewerUids', 'viewerNames', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'statusId', 'ownerUid', 'ownerName', 'ownerAvatarUrl', 'textContent',
+               'mediaUrl', 'backgroundHex', 'createdAtEpoch', 'expiresAtEpoch',
+               'visibility', 'audienceUids', 'viewerUids', 'viewerNames',
+               'createdAt', 'updatedAt'
+             ]) &&
+             data.statusId is string && data.statusId == statusId &&
+             data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+             data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 80 &&
+             data.textContent is string && data.textContent.size() <= 700 &&
+             data.backgroundHex is int &&
+             (data.createdAtEpoch is int || data.createdAtEpoch is float) &&
+             (data.expiresAtEpoch is int || data.expiresAtEpoch is float) &&
+             data.expiresAtEpoch <= data.createdAtEpoch + 90000000 &&
+             data.visibility in ['EVERYONE', 'MY_CONTACTS', 'NOBODY'] &&
+             data.audienceUids is list && data.audienceUids.size() >= 1 && data.audienceUids.size() <= 200 &&
+             data.viewerUids is list && data.viewerUids.size() <= 500 &&
+             data.viewerNames is map &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time &&
+             (!('ownerAvatarUrl' in data) || (data.ownerAvatarUrl is string && data.ownerAvatarUrl.size() <= 500)) &&
+             (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 1000));
+    }
+
+    match /statuses/{statusId} {
+      allow get: if isSignedIn() && isValidId(statusId) &&
+                    (resource == null ||
+                     request.auth.uid in existing().audienceUids ||
+                     existing().visibility == 'EVERYONE');
+
+      allow list: if isSignedIn() &&
+                     (request.auth.uid in existing().audienceUids ||
+                      existing().visibility == 'EVERYONE');
+
+      allow create: if isSignedIn() && isValidId(statusId) &&
+                       incoming().ownerUid == request.auth.uid &&
+                       request.auth.uid in incoming().audienceUids &&
+                       incoming().viewerUids.size() == 0 &&
+                       isValidStatus(incoming(), statusId);
+
+      allow update: if isSignedIn() && isValidId(statusId) &&
+                       isValidStatus(incoming(), statusId) &&
+                       incoming().statusId == existing().statusId &&
+                       incoming().ownerUid == existing().ownerUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         (existing().ownerUid == request.auth.uid &&
+                          incoming().diff(existing()).affectedKeys().hasOnly([
+                            'textContent', 'mediaUrl', 'backgroundHex', 'visibility',
+                            'audienceUids', 'updatedAt'
+                          ])) ||
+                         (existing().ownerUid != request.auth.uid &&
+                          (request.auth.uid in existing().audienceUids ||
+                           existing().visibility == 'EVERYONE') &&
+                          incoming().diff(existing()).affectedKeys().hasOnly([
+                            'viewerUids', 'viewerNames', 'updatedAt'
+                          ]))
+                       );
+
+      allow delete: if isSignedIn() && isValidId(statusId) &&
+                       existing().ownerUid == request.auth.uid;
+    }
+
+    // Server-side admins. The app only ever READS admins/{ownUid} to learn
+    // whether the signed-in user is an admin. Creating/removing admins is
+    // admin-only; the very first admin document must be created directly in
+    // the Firebase console (Firestore data tab), never from the app.
+    function isValidAdminDoc(data, adminUid) {
+      return data.keys().hasAll(['uid', 'role', 'active', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['uid', 'role', 'active', 'note', 'createdAt', 'updatedAt']) &&
+             data.uid is string && data.uid == adminUid &&
+             data.role in ['SUPER_ADMIN', 'ADMIN'] &&
+             data.active is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time &&
+             (!('note' in data) || (data.note is string && data.note.size() <= 200));
+    }
+
+    match /admins/{adminUid} {
+      // Own document: so the app can check "am I an admin?". Anyone else's
+      // admin document is readable only by an existing admin.
+      allow get: if isSignedIn() && isValidId(adminUid) &&
+                    (request.auth.uid == adminUid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(adminUid) &&
+                       isValidAdminDoc(incoming(), adminUid);
+      allow update: if isAdmin() && isValidId(adminUid) &&
+                       isValidAdminDoc(incoming(), adminUid) &&
+                       incoming().uid == existing().uid &&
+                       incoming().createdAt == existing().createdAt;
+      allow delete: if isAdmin() && isValidId(adminUid);
+    }
+
+    // Append-only admin audit trail: admins write their own actions,
+    // admins read, nobody can edit or delete history.
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['adminUid', 'action', 'targetId', 'details', 'createdAt']) &&
+             data.keys().hasOnly(['adminUid', 'action', 'targetId', 'details', 'createdAt']) &&
+             data.adminUid is string && data.adminUid == request.auth.uid &&
+             data.action is string && data.action.size() >= 1 && data.action.size() <= 64 &&
+             data.targetId is string && data.targetId.size() <= 128 &&
+             data.details is string && data.details.size() <= 500 &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    match /admin_audit_logs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin() && isValidId(logId) && isValidAuditLog(incoming());
+      allow update, delete: if false;
+    }
+
+  }
+}

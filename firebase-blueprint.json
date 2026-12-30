@@ -1,0 +1,267 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "Rabta User Profile",
+      "description": "Authenticated Rabta user account profile and onboarding completion state stored per user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the authenticated owner."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User's chosen Rabta display name."
+        },
+        "phoneNumber": {
+          "type": "string",
+          "description": "Verified E.164 mobile number if signed in via phone."
+        },
+        "countryCode": {
+          "type": "string",
+          "description": "ISO 3166-1 alpha-2 country code selected during onboarding."
+        },
+        "email": {
+          "type": "string",
+          "description": "Optional backup email address associated with the account."
+        },
+        "photoUri": {
+          "type": "string",
+          "description": "Optional profile photo URI selected via Photo Picker or provider."
+        },
+        "statusBio": {
+          "type": "string",
+          "description": "Optional About / Status message shown to contacts."
+        },
+        "onboardingCompleted": {
+          "type": "boolean",
+          "description": "True once the user completes profile setup and backup/skip step."
+        },
+        "backupConfigured": {
+          "type": "boolean",
+          "description": "True if user configured an encrypted backup during onboarding."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp() on every update."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "phoneNumber",
+        "countryCode",
+        "onboardingCompleted",
+        "backupConfigured",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RabtaDirectoryEntry": {
+      "title": "Rabta Directory Entry",
+      "description": "SHA-256 hashed E.164 phone lookup record enabling privacy-preserving Rabta contact discovery.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "phoneHash": {
+          "type": "string",
+          "description": "64-character lowercase SHA-256 hex digest of normalized E.164 number."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Public Rabta display name."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["uid", "phoneHash", "displayName", "updatedAt"]
+    },
+    "ChatThread": {
+      "title": "Rabta Chat Thread",
+      "description": "Metadata document for an end-to-end encrypted direct or group conversation shared by its participants.",
+      "type": "object",
+      "properties": {
+        "chatId": {
+          "type": "string",
+          "description": "Unique conversation document ID (deterministic for 1:1 chats)."
+        },
+        "title": {
+          "type": "string",
+          "description": "Conversation or group title."
+        },
+        "type": {
+          "type": "string",
+          "enum": ["DIRECT", "GROUP"],
+          "description": "Conversation type."
+        },
+        "participantUids": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Firebase Auth UIDs of authorized conversation members."
+        },
+        "participantNames": {
+          "type": "object",
+          "description": "Optional UID -> displayName map for thread title resolution."
+        },
+        "lastMessage": {
+          "type": "string",
+          "description": "Latest message preview."
+        },
+        "lastMessageTime": {
+          "type": "string",
+          "description": "Formatted time label of latest message."
+        },
+        "lastMessageEpoch": {
+          "type": "number",
+          "description": "Epoch millis of latest message for client ordering."
+        },
+        "createdBy": {
+          "type": "string",
+          "description": "Firebase Auth UID of the thread creator."
+        },
+        "disappearingSeconds": {
+          "type": "number",
+          "description": "Optional disappearing message timer in seconds (0 = disabled)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when thread was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update."
+        }
+      },
+      "required": [
+        "chatId",
+        "title",
+        "type",
+        "participantUids",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChatMessageDoc": {
+      "title": "Rabta Chat Message",
+      "description": "Synced chat message stored inside /chats/{chatId}/messages/{messageId} and cached offline in Room.",
+      "type": "object",
+      "properties": {
+        "messageId": {
+          "type": "string",
+          "description": "Unique client-generated message ID matching Room MessageEntity.messageId."
+        },
+        "chatId": {
+          "type": "string",
+          "description": "Parent conversation ID."
+        },
+        "senderId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the sender."
+        },
+        "senderName": {
+          "type": "string",
+          "description": "Sender display name."
+        },
+        "receiverId": {
+          "type": "string",
+          "description": "Optional recipient Firebase Auth UID for direct chats."
+        },
+        "content": {
+          "type": "string",
+          "description": "Message body or media caption."
+        },
+        "encryptedPayloadJson": {
+          "type": "string",
+          "description": "Signal X3DH / Double Ratchet / SenderKey envelope metadata."
+        },
+        "timestampLabel": {
+          "type": "string",
+          "description": "Human-readable time label."
+        },
+        "clientTimestampEpoch": {
+          "type": "number",
+          "description": "Sender epoch millis for deterministic ordering."
+        },
+        "type": {
+          "type": "string",
+          "enum": ["TEXT", "VOICE", "IMAGE", "VIDEO", "DOCUMENT", "LOCATION", "CONTACT", "POLL"],
+          "description": "Message content type."
+        },
+        "deliveryStatus": {
+          "type": "string",
+          "enum": ["SENDING", "SENT", "DELIVERED", "READ"],
+          "description": "Synchronized delivery/read state."
+        },
+        "participantUids": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Denormalized participant UIDs matching parent thread for collection security rules."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of message creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest delivery status, reaction, or edit update."
+        }
+      },
+      "required": [
+        "messageId",
+        "chatId",
+        "senderId",
+        "senderName",
+        "content",
+        "type",
+        "deliveryStatus",
+        "participantUids",
+        "clientTimestampEpoch",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Per-user private Rabta profile and onboarding state gated strictly by owner UID."
+    },
+    "/rabta_directory/{phoneHash}": {
+      "schema": {
+        "$ref": "#/entities/RabtaDirectoryEntry"
+      },
+      "description": "Privacy-preserving SHA-256 phone hash contact discovery lookup table."
+    },
+    "/chats/{chatId}": {
+      "schema": {
+        "$ref": "#/entities/ChatThread"
+      },
+      "description": "Shared direct and group conversation metadata accessible only to participantUids."
+    },
+    "/chats/{chatId}/messages/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/ChatMessageDoc"
+      },
+      "description": "Real-time chat messages scoped strictly to parent chat participants."
+    }
+  }
+}

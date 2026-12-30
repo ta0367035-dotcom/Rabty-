@@ -1,0 +1,33 @@
+Rabta: final logo + demo data removal (2026-12-22, no upload, no APK built)
+
+LOGO (RabtaFinalLogo.webp applied everywhere, full/uncropped on white)
+- drawable/rabta_brand_icon.webp (768px, 40KB), rabta_vip_logo.webp (800px, 43KB),
+  rabta_hero_banner.webp (800px, 43KB) — replaced old 853KB PNGs (deleted).
+- Launcher adaptive: white background, foreground 84dp centred (was 66dp on dark green).
+- Legacy + round mipmaps regenerated all 5 densities (round = 72% on white disc).
+- RabtaLogoEmblem: white backdrop, image no longer circle-clipped (splash/top bar/about/legal).
+- Onboarding hero: ContentScale.Fit (was Crop) so full logo + Urdu name shows.
+- Visually verified adaptive + round composites: crescent, Rabta, SMS/CALL line, Urdu all uncut.
+
+DEMO DATA REMOVED
+- RabtaSeedData: only real Rabta AI Assistant chat + welcome message remain.
+  Contacts, managed/admin users, support tickets, calls, statuses = empty.
+  Removed fake chats (Ahmad/Sara/Ali/Fatima/Tariq/Family/Office/Announcements 1420 members).
+- Repository: fresh install seeds AI chat only; startup purge deletes legacy demo
+  IDs from existing installs (chats+messages, contacts ct_1..7, users u_*, tickets,
+  calls c1..c4, statuses s1..s3). Fake linked devices removed; default/new user
+  isAdmin=false (was true for everyone).
+- ContactSyncEngine: seed-contact matching removed.
+- GroupsScreen: fake Global Announcements card removed (opened dead chat).
+- ChatScreen preview sample renamed generic. Placeholder name@example.com kept (form hint only).
+
+TESTS
+- Updated seed-dependent tests: ExampleRobolectricTest (no-demo assertion, chat_ai,
+  self-created status), RabtaComposeUiTest (announcements card absent).
+- Static checks passed: res XML well-formed, Kotlin brace balance, no demo names/
+  example.com data in main source, logo composites visually checked.
+- NOT run: Gradle unit tests / APK build — no Java/Android SDK on this machine
+  (java not found, gradlew not executable). Needs Actions/AI Studio build + phone test.
+- Still pending (not in this task): FCM notifications, WebRTC internet calls,
+  in-app SIM call/SMS, release minify, allowBackup, hardcoded admin emails,
+  two-phone OTP/chat verification. Do not claim E2EE to users until verified.

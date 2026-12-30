@@ -1,0 +1,9 @@
+Rabta v5.0.2 (50002) fixed3
+- Number-only login: email/Google login screen removed, onboarding -> phone, old email-only session signed out, MAIN requires verified phoneNumber (fake OTP bypass closed). OTP verify still Firebase-only; wrong code rejected. SMS sending still needs Blaze billing (paid) - honest message, no email suggestion.
+- Same logo everywhere: launcher, splash/onboarding, phone login, top bar, About, legal all use rabta_brand_icon via RabtaLogoEmblem; duplicate vip/hero logo files deleted.
+- New Chat: auto-loads all phone contacts on open (permission asked once), taller list, empty/loading state.
+- AI: model gemini-3.8-flash (invalid) -> gemini-2.5-flash; offline fallback replies in Urdu/Roman Urdu/English, no repeated offline notice; live prompt replies in user language. AppCheck token invalid still blocks live AI until Firebase project access/SHA setup.
+- Keyboard: adjustNothing + imePadding (was double inset gap).
+- Admin: fake local admin disabled and hidden (hardcoded password, self-generated 2FA, personal email removed). Real admin needs server-side Firestore admins/{uid}.
+- Size: R8 minify+shrinkResources+crunchPngs in debug AND release, unused retrofit/moshi/okhttp deps removed, duplicate logos removed, allowBackup=false. Expect large drop from 29MB; verify in Actions (no local SDK).
+- Version 5.0.1 -> 5.0.2.
