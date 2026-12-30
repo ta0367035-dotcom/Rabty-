@@ -22,3 +22,18 @@ gradle.buildFinished {
     }
   }
 }
+
+// Capture error log lines as annotations (compiler e: messages).
+try {
+  val loggingManager = gradle.services.get(org.gradle.internal.logging.LoggingManagerInternal::class.java)
+  loggingManager.addOutputEventListener { event ->
+    try {
+      val msg = event.toString()
+      if (msg.contains("e: ") || msg.contains("error:")) {
+        println("::error::KOTLINERR " + msg.replace("\n", " | ").take(900))
+      }
+    } catch (ignored: Exception) {}
+  }
+} catch (ignored: Exception) {
+  println("::warning::log capture unavailable: " + ignored.message)
+}
