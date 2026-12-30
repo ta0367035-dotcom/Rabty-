@@ -36,6 +36,10 @@ jobs:
           if [ ! -f .env ] && [ -f .env.example ]; then
             cp .env.example .env
           fi
+          if ! grep -q '^kotlin-android' gradle/libs.versions.toml; then
+            sed -i '/^\[plugins\]/a kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }' gradle/libs.versions.toml
+          fi
+          grep -A 8 '^\[plugins\]' gradle/libs.versions.toml
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -44,7 +48,11 @@ jobs:
 
       - name: Build debug APK
         run: |
-          gradle wrapper --gradle-version 8.13
+          mkdir -p /tmp/wrapper
+          cd /tmp/wrapper
+          gradle wrapper --gradle-version 8.13 --distribution-type bin
+          cp gradle/wrapper/gradle-wrapper.jar "$GITHUB_WORKSPACE/gradle/wrapper/gradle-wrapper.jar"
+          cd "$GITHUB_WORKSPACE"
           chmod +x ./gradlew
           ./gradlew :app:assembleDebug --stacktrace
 
