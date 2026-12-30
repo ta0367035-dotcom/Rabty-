@@ -49,6 +49,7 @@ jobs:
       - name: Build debug APK
         run: |
           mkdir -p /tmp/wrapper
+          touch /tmp/wrapper/settings.gradle
           cd /tmp/wrapper
           gradle wrapper --gradle-version 8.13 --distribution-type bin
           cp gradle/wrapper/gradle-wrapper.jar "$GITHUB_WORKSPACE/gradle/wrapper/gradle-wrapper.jar"
