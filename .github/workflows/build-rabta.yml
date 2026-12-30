@@ -44,15 +44,16 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.13'
+          gradle-version: '9.3.1'
 
       - name: Build debug APK
         run: |
           mkdir -p /tmp/wrapper
           touch /tmp/wrapper/settings.gradle
           cd /tmp/wrapper
-          gradle wrapper --gradle-version 8.13 --distribution-type bin
+          gradle wrapper --gradle-version 9.3.1 --distribution-type bin
           cp gradle/wrapper/gradle-wrapper.jar "$GITHUB_WORKSPACE/gradle/wrapper/gradle-wrapper.jar"
+          cp gradle/wrapper/gradle-wrapper.properties "$GITHUB_WORKSPACE/gradle/wrapper/gradle-wrapper.properties"
           cp gradlew "$GITHUB_WORKSPACE/gradlew"
           cd "$GITHUB_WORKSPACE"
           chmod +x ./gradlew
