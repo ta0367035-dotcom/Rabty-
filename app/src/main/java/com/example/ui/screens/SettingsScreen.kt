@@ -166,7 +166,7 @@ fun SettingsScreen(
                 icon = Icons.Outlined.Devices,
                 iconColor = RabtaGreenPrimary,
                 title = "Linked Devices",
-                subtitle = "Manage your linked devices",
+                subtitle = "This phone only for now — linking other devices is coming soon",
                 testTag = "settings_linked_devices",
                 onClick = { viewModel.navigateTo(Screen.LINKED_DEVICES) }
             )
@@ -219,6 +219,7 @@ fun SettingsScreen(
 
         // Preferences
         item {
+            SettingsItemRow(icon = Icons.Outlined.Devices, iconColor = RabtaGreenPrimary, title = "Communities & Channels", subtitle = "Coming soon — not available yet", testTag = "settings_communities_channels", onClick = {})
             SettingsCategoryHeader(title = "Preferences")
             SettingsItemRow(
                 icon = Icons.Outlined.Language,

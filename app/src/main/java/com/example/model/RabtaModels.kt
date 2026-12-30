@@ -77,7 +77,9 @@ data class ChatMessage(
     val mediaMimeType: String? = null,
     val mediaSizeBytes: Long = 0L,
     val receiverId: String = "",
-    val cloudSyncedAtEpoch: Long = 0L
+    val cloudSyncedAtEpoch: Long = 0L,
+    val isViewOnce: Boolean = false, // WhatsApp view-once: media opens once, then hidden
+    val viewOnceOpened: Boolean = false
 )
 
 enum class ConversationType {

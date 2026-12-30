@@ -56,7 +56,8 @@ data class RabtaUserPreferences(
     val enterIsSend: Boolean = false,
     val chatFontScale: String = "Medium",
     val termsAcceptedVersion: String = "",
-    val termsAcceptedEpoch: Long = 0L
+    val termsAcceptedEpoch: Long = 0L,
+    val chatWallpaper: String = "Default"
 )
 
 class RabtaPreferencesManager(private val context: Context) {
@@ -97,6 +98,7 @@ class RabtaPreferencesManager(private val context: Context) {
         val CHAT_FONT_SCALE = stringPreferencesKey("chat_font_scale")
         val TERMS_VERSION = stringPreferencesKey("terms_accepted_version")
         val TERMS_EPOCH = longPreferencesKey("terms_accepted_epoch")
+        val CHAT_WALLPAPER = stringPreferencesKey("chat_wallpaper")
     }
 
     val preferencesFlow: Flow<RabtaUserPreferences> = context.rabtaDataStore.data.map { prefs ->
@@ -153,10 +155,12 @@ class RabtaPreferencesManager(private val context: Context) {
             enterIsSend = prefs[Keys.ENTER_IS_SEND] ?: false,
             chatFontScale = prefs[Keys.CHAT_FONT_SCALE] ?: "Medium",
             termsAcceptedVersion = prefs[Keys.TERMS_VERSION] ?: "",
-            termsAcceptedEpoch = prefs[Keys.TERMS_EPOCH] ?: 0L
+            termsAcceptedEpoch = prefs[Keys.TERMS_EPOCH] ?: 0L,
+            chatWallpaper = prefs[Keys.CHAT_WALLPAPER] ?: "Default"
         )
     }
 
+    suspend fun setChatWallpaper(name: String) { context.rabtaDataStore.edit { it[Keys.CHAT_WALLPAPER] = name } }
     suspend fun setLanguage(language: AppLanguage) {
         context.rabtaDataStore.edit { it[Keys.LANGUAGE] = language.code }
     }
