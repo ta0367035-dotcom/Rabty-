@@ -37,7 +37,10 @@ jobs:
             cp .env.example .env
           fi
           sed -i '/kotlin\.android/d' build.gradle.kts app/build.gradle.kts
-          grep -n plugins -A 8 build.gradle.kts app/build.gradle.kts
+          sed -i '/^\[plugins\]/i androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version = "2.10.0" }' gradle/libs.versions.toml
+          sed -i '/^\[plugins\]/i androidx-work-testing = { group = "androidx.work", name = "work-testing", version = "2.10.0" }' gradle/libs.versions.toml
+          sed -i '/^\[plugins\]/i firebase-messaging = { group = "com.google.firebase", name = "firebase-messaging" }' gradle/libs.versions.toml
+          grep -E 'work|messaging' gradle/libs.versions.toml
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -55,7 +58,7 @@ jobs:
           cp gradlew "$GITHUB_WORKSPACE/gradlew"
           cd "$GITHUB_WORKSPACE"
           chmod +x ./gradlew
-          ./gradlew :app:assembleDebug --stacktrace
+          ./gradlew :app:assembleDebug
 
       - name: Rename APK to Rabta.apk
         run: |
