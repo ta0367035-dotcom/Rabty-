@@ -1,0 +1,71 @@
+Task B — Real ciphertext for chat (62) + free FCM server + debug APK workflow (2026-12-30)
+No Java on this machine: NOT compiled. Algorithm simulated in Node (direct/self/group
+decrypt OK, wrong key/tamper/AAD-replay fail). az-test.py NOT modified: 70/70 PASS,
+check 62 (ciphertext leaves phone) now passes on real code, but az-test is static —
+two-phone test still required. NO user-visible encryption claim was added; the
+privacy dialog now only says protection is still being verified on real phones.
+
+WHAT WAS FAKE BEFORE
+- FirestoreChatRepository sent readable "content" + thread "lastMessage" to Firestore.
+- RabtaRepository built a payloadJson with protocol/iv only — no ciphertext in it.
+- DeviceE2eeManager invented the PEER's identity locally (fake session/safety number).
+  It is DELETED. SignalProtocolEngine/GroupSenderKeyEngine remain as tested-but-unused
+  primitives; they are not wired into sending.
+
+WHAT IS REAL NOW (per-message ECIES, direct + group same fan-out)
+- NEW security/MessageCipher.kt: fresh AES-256-GCM content key per message; payload
+  JSON {content, replyToSnippet, mediaUrl}; AAD binds chatId|senderId|messageId|type;
+  content key wrapped per recipient (all participants + sender) via ephemeral P-256
+  ECDH + HKDF-SHA256 + AES-GCM, using recipient public keys from public_keys/{uid}.
+- NEW security/DeviceKeyManager.kt: persistent per-install P-256 identity key;
+  private key wrapped by Android KeyStore AES-GCM key, stored in private prefs,
+  excluded from backup/device-transfer rules. Public key published on cloud-sync
+  start and before sends (public_keys/{uid}).
+- FirestoreChatRepository: send/edit upload content="" + ciphertext envelope only;
+  thread lastMessage forced ""; mediaUrl/replyToSnippet moved inside envelope;
+  receive decrypts on-device, legacy readable docs still shown, unreadable envelope
+  shows honest placeholder. FAIL-CLOSED: if any participant has not published a
+  device key (old app version / never opened new version), the message is NOT sent
+  readable — it stays pending and the offline flush retries. No plaintext fallback.
+- RabtaRepository: fake payload/safety-number/group-key-id removed; Settings
+  fingerprint is now the real device public-key fingerprint.
+- firestore.rules: public_keys (owner-write, peer get, no list, exact fields),
+  push_jobs (create-only for chat participants, clients cannot read), envelope cap
+  4096 -> 65536, create with envelope + readable content rejected.
+- firestore.test.js updated to new message shape + new public_keys/push_jobs/
+  plaintext-leak tests (syntax checked; emulator not run here).
+- NEW test RabtaMessageCipherTest (3 tests: direct+self, group fan-out, tamper/AAD).
+
+HONEST LIMITS (not done / not claimed)
+- Key directory is server-trusted: server could substitute a public key; no
+  safety-number verification UI yet. No forward secrecy vs later private-key
+  compromise, no ratchet/post-compromise security.
+- One key per install: reinstall/new phone = old messages unreadable there
+  (placeholder), no key backup/transfer yet.
+- Metadata still visible to server: participants, sender name, type, timing,
+  reactions, voice duration, media mime/size. Status text (statuses) is still
+  readable in Firestore. Local Room DB on the phone is readable if phone unlocked.
+  Media files themselves are not encrypted (only their URL is inside envelope;
+  no Firebase Storage upload code exists in the app).
+- DEPLOY ORDER MATTERS: deploy new firestore.rules and update ALL phones together.
+  New APK + old rules = sends stuck pending (public_keys denied). Old APK + new
+  rules = old sends rejected (envelope + readable content). Group sends block
+  until every member has opened the new version once (key published).
+
+FCM FREE SERVER (no Blaze/billing)
+- FCM-FREE-SERVER.md: full design, limits, setup, alternatives.
+- App writes push_jobs outbox docs (no message content) after each message;
+  server/fcm_worker.py + server/requirements.txt send via FCM HTTP v1 (Admin SDK),
+  mark sent/failed, clear dead tokens, clean old jobs.
+- .github/workflows/fcm-push-worker.yml: cron every 5 min + manual run; secret
+  FIREBASE_SERVICE_ACCOUNT_JSON required (service-account JSON, never commit).
+- Honest delay: pushes arrive 5-15+ min late on GitHub cron; private-repo free
+  minutes are not enough for */5 (public repo, longer interval, or Cloudflare
+  Workers cron ~1 min — see doc). Worker NOT run against real project here.
+
+APK WORKFLOW
+- .github/workflows/build-rabta.yml: JDK 17 (temurin), Android 36 SDK, Gradle
+  wrapper :app:assembleDebug, artifact upload (rabta-debug-apk, 14 days).
+  Debug signing only, no secrets; NOT a Play release build.
+- NOT pushed from here: Tanveer/parent pushes the repo (default branch) for
+  workflows/cron to take effect. app/google-services.json must be in the repo.

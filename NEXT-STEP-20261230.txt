@@ -1,0 +1,6 @@
+Rabta next step status 2026-12-30
+1. GitHub repo ta0367035-dotcom/Rabty- PUBLIC hai, purana code + Rabta.apk sab ko nazar aa raha hai. Private karna baaki.
+2. Naya code (66 files, UPLOAD-MANIFEST.txt) push try kiya: GitHub 403 Resource not accessible by integration. Muse GitHub app is repo par installed/authorized nahi. Tanveer ko https://github.com/apps/meta-muse-ai/installations/new par Rabty- repo select karke install karna hoga, phir push + Actions APK banega.
+3. Firebase rules publish + pehla admin: browser console chahiye, subagent browser nahi chala sakta. Parent agent browser se kare: console.firebase.google.com project Rabty app my, Firestore Database > Rules > firestore.rules ka naya text paste > Publish. Pehla admin: Authentication mein Tanveer ka uid dekh kar Firestore mein admins/{uid} doc: role SUPER_ADMIN, active true. UID pehle login ke baad milega, SMS billing ke baghair login nahi hoga, is liye admin doc abhi nahi ban sakta jab tak Tanveer app mein login na kare.
+4. Billing/card nahi lagaya.
+5. google-services.json repo/code mein nahi, Firebase console se download karke app/ mein rakhna hoga warna APK mein Firebase kaam nahi karega.

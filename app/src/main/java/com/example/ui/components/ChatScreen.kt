@@ -12,6 +12,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -229,8 +230,9 @@ fun ChatMessageItem(
                         Spacer(modifier = Modifier.width(4.dp))
                         Icon(
                             imageVector = when (message.status) {
-                                MessageStatus.READ, MessageStatus.DELIVERED -> Icons.Default.DoneAll
-                                else -> Icons.Default.Done
+                                MessageStatus.SENDING -> Icons.Default.Schedule
+                                MessageStatus.SENT -> Icons.Default.Done
+                                MessageStatus.DELIVERED, MessageStatus.READ -> Icons.Default.DoneAll
                             },
                             contentDescription = message.status.name,
                             tint = if (message.status == MessageStatus.READ) Color(0xFF53BDEB) else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -251,7 +253,7 @@ fun ChatScreenPreview() {
             id = "1",
             chatId = "c1",
             senderId = "u1",
-            senderName = "Ahmad Khan",
+            senderName = "Rabta User",
             content = "Assalam o Alaikum! Are you free for a call?",
             timestamp = "9:20 PM",
             isFromMe = false
@@ -261,7 +263,7 @@ fun ChatScreenPreview() {
             chatId = "c1",
             senderId = "me",
             senderName = "Tanveer",
-            content = "Walaikum Assalam Ahmad! Yes, I am available.",
+            content = "Walaikum Assalam! Yes, I am available.",
             timestamp = "9:21 PM",
             isFromMe = true,
             status = MessageStatus.READ
@@ -272,7 +274,7 @@ fun ChatScreenPreview() {
         ChatScreen(
             messages = sampleMessages,
             onSendMessage = { },
-            chatTitle = "Ahmad Khan"
+            chatTitle = "Rabta User"
         )
     }
 }

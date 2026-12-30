@@ -1,0 +1,46 @@
+Task A — FCM push (receiving side) + honest internet-call notice (2026-12-30)
+No Java on this machine: NOT compiled. Code written carefully, imports/braces checked by grep.
+
+FCM PUSH (client/receiving side complete):
+- gradle/libs.versions.toml: firebase-messaging added (version from Firebase BOM 34.17.0).
+- app/build.gradle.kts: implementation(libs.firebase.messaging).
+- NEW firebase/RabtaMessagingService.kt: FirebaseMessagingService; onNewToken saves token;
+  onMessageReceived shows notification (data keys title/body/type=group/chatId) on existing
+  rabta_messages / rabta_groups channels. No token/message logging.
+- NEW firebase/FcmTokenRegistrar.kt: fetches token, saves via UserProfileRepository.
+- firebase/UserProfileRepository.kt: UserProfile.fcmToken field + saveFcmToken() writing
+  users/{uid}.fcmToken (+updatedAt); silently skips if signed out or profile doc not created
+  yet; retried after login/onboarding.
+- ui/RabtaViewModel.kt: registerFcmToken() on auth session, after profile setup, after
+  onboarding backup step.
+- util/RabtaNotificationHelper.kt: showPushNotification() (permission-checked, tap opens app);
+  channel names/descriptions made honest (Call Alerts, no "encrypted" wording).
+- AndroidManifest.xml: service entry (exported=false, MESSAGING_EVENT) + default
+  notification channel/icon meta-data. POST_NOTIFICATIONS permission already existed.
+- firestore.rules: fcmToken allowed on users/{uid} (string <=1024, create+update) —
+  REQUIRED, old rules would have rejected the token write. Rules must be deployed to
+  Firebase for token saving to work.
+- google-services.json already present, package com.aistudio.rabta.chat matches appId.
+
+STILL MISSING FOR REAL PUSHES (not done, needs decision/billing):
+- Sending side: a push to another user needs a trusted server (Cloud Functions = Blaze
+  billing/card, or another server) holding FCM credentials. Client code alone cannot send.
+  Nothing billing-related was enabled. Until a sender exists, tokens are saved and the app
+  can display pushes, but no push will actually be sent when a message arrives.
+
+INTERNET CALL TRUTH (no WebRTC existed; ActiveCallScreen was UI-only):
+- DELETED ui/screens/ActiveCallScreen.kt; removed Screen.ACTIVE_CALL, ActiveCallSession,
+  endCall/toggleMute/toggleSpeaker/toggleVideo/flipCamera from RabtaViewModel + MainActivity.
+- startCall(AUDIO/VIDEO) now sets InternetCallNotice; MainActivity shows dialog:
+  "انٹرنیٹ کال جلد آ رہی ہے / Internet voice/video call is coming soon — not available yet"
+  with [SIM Call / سم کال] (existing dual-SIM sheet) and [Close / بند کریں].
+  No fake call screen, no fake call-history record anymore. SIM_CALL unchanged.
+  This covers all call buttons: chat header video/voice, contact-info, Calls tab rows,
+  new-call dialog (button renamed Audio -> Internet; contact-info Voice -> Internet).
+- CallsScreen: fake "Create Call Link" card + rabta.call/e2ee link dialog removed,
+  replaced with non-clickable "Internet Call — Coming Soon" info card; history tag
+  "E2EE VoIP" -> "Internet call"; honest content descriptions.
+- Claims fixed: AuthScreens tagline, SettingsSubScreens (silence unknown callers +
+  "Call Alerts" toggle), LegalAndStarredScreens (mic/camera + notifications text),
+  notification channel names.
+- Test updated: RabtaAuthFlowTest no longer references Screen.ACTIVE_CALL.

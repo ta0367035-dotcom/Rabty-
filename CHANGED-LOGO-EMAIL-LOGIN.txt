@@ -1,0 +1,21 @@
+Rabta v5.0.1 (versionCode 50001) — logo + free email login fix
+Date: 2026-12-22
+
+1) Launcher logo zoom / crescent cut
+- Adaptive icon foreground reduced 84dp -> 64dp (inside 108dp canvas, safe padding).
+- Legacy mipmaps regenerated from rabta_brand_icon.webp on white: square logo 66% of icon, round logo 54% inside circle, all 5 densities.
+- In-app RabtaLogoEmblem inner padding increased 6% -> 15% so crescent/Rabta/Urdu are not clipped by the circle.
+
+2) Phone OTP BILLING_NOT_ENABLED -> free Email login primary
+- google-services.json project_id: gen-lang-client-0814384690 (project_number 395369545418), package com.aistudio.rabta.chat. This is NOT the My Key project (gen-lang-client-0416394434). Email/Password and Google providers must be enabled in THIS Rabta project: Firebase Console > Authentication > Sign-in method.
+- New EmailRegistrationScreen is now the first login screen after terms: Create new account / I already have an account, email + password (eye toggle), Forgot password (reset email), country picker + mobile number (profile/directory only, clearly labelled no SMS code sent).
+- Google login added via Credential Manager + GetGoogleIdOption using R.string.default_web_client_id (web OAuth client present in google-services.json) -> Firebase GoogleAuthProvider. Needs Google provider enabled + SHA-1 of signing key in Firebase for the debug/release build.
+- Phone SMS screen kept as secondary option with honest banner: SMS codes cost money, phone-code login may not work yet, Email/Google free. BILLING_NOT_ENABLED and OPERATION_NOT_ALLOWED now show that honest message instead of raw/internal Firebase setup text.
+- CountryList expanded 45 -> 197 countries/territories, searchable picker on both email and phone screens. Pakistan default and quick-select unchanged.
+- Profile save now stores the account email (regEmail/user.email), not only backup email.
+
+Not done / needs owner-side Firebase switches (no upload, no billing, no card):
+- Enable Email/Password (+ Google) in project gen-lang-client-0814384690.
+- Add signing SHA-1/SHA-256 there for Google/Phone auth.
+- Real SMS OTP still requires Blaze billing per SMS; not enabled.
+- Not compiled locally (no Java/Android SDK here); GitHub Actions assembleDebug is the proof. Static checks: brace/paren balance, res XML well-formed, 197 unique country codes.

@@ -1,0 +1,66 @@
+Rabta fixes 24 + 27 + 44 (2026-12-30)
+No billing/card used. az-test.py NOT modified; checks 24/27/44 now PASS (70/70).
+
+(24) Profile photo visible to other users
+- NEW util/ProfilePhotoCodec.kt: a picked local content:// photo is shrunk to a
+  small JPEG thumbnail (<=256px, <=32k chars) and published as a data URI in
+  rabta_directory (no paid Firebase Storage). Receiving phone decodes it to
+  filesDir/peer_avatars/<uid>.jpg for the image loader.
+- firebase/UserProfileRepository.kt: saveUserProfile + updatePrivacyVisibility
+  publish the thumbnail and respect the saved visibility (NOBODY publishes
+  nothing; profile save no longer re-publishes a NOBODY photo). Directory
+  lookup returns photo/bio/visibility, blanking NOBODY photos on read too.
+- firebase/FirestoreChatRepository.kt: peer lookup blanks NOBODY photos.
+- data/RabtaRepository.kt: peer avatar materialized to a local file; avatar
+  cleared when the peer hides their photo.
+- firestore.rules: directory photoUri cap 500 -> 40000; rules REJECT a
+  NOBODY entry that still carries a photoUri (server-side privacy).
+
+(27) Group add/remove/leave members
+- firebase/FirestoreChatRepository.kt: addGroupMember / removeGroupMember /
+  leaveGroup (transactions) + getChatThread. Creator-only add/remove;
+  leave removes only self; last member leaving deletes the thread.
+- firestore.rules: chats update allows participantUids change only for
+  GROUP + creator, or a member removing only themselves. Direct chats and
+  thread type can never change. Delete also allowed for sole participant.
+- data/RabtaRepository.kt: groupMembers / addGroupMember(contact) /
+  removeGroupMember / leaveGroup with local participant+count update,
+  system messages, local copy dropped on leave; cloud sync now merges
+  groupMembersCount/type and prunes groups I was removed from.
+- ui/RabtaViewModel.kt: group member state + actions with toast messages.
+- ui/screens/GroupsScreen.kt: group info dialog lists members (creator
+  badge), Add member contact picker (creator), remove button + confirm
+  (creator), Leave group + confirm; long-press menu: Group info & members,
+  Leave Group.
+- model/RabtaModels.kt: GroupMember data class.
+
+(44) Real server-side admin
+- firestore.rules: isAdmin() = active admins/{uid} doc exists.
+  match /admins/{adminUid}: own get (app checks "am I admin?"), list/create/
+  update/delete admin-only. match /admin_audit_logs: admin append + read,
+  no edit/delete. users: admin may list/read and change ONLY accountStatus;
+  users cannot set their own accountStatus; admins get NO chat/message access.
+- NEW firebase/AdminRepository.kt: checkOwnAdminStatus() reads admins/{uid},
+  listUsersForAdmin(), setUserAccountStatus(), writeAuditLog().
+  No hardcoded password/email anywhere.
+- data/RabtaRepository.kt: refreshAdminStatus() on cloud sync start,
+  loadAdminUsersFromCloud(), admin approve/reject/suspend/reactivate guarded
+  by verified session + pushed to Firestore with audit log; admin session
+  cleared on sign-out. authenticateSuperAdmin still always refuses.
+- ui/RabtaViewModel.kt: openAdminConsoleIfVerified() - the only entry;
+  navigateTo(ADMIN_DASHBOARD) still blocked for normal navigation.
+- ui/screens/SettingsScreen.kt: "Admin Console" row (server check on tap).
+- ui/screens/AdminDashboardScreen.kt: email/password/2FA form removed;
+  gate now only checks server admin status.
+
+Tests
+- firestore.test.js: +3 tests (directory photo/NOBODY, group membership
+  rules, admins collection + audit + admin-no-chat-access). node --check OK.
+  Emulator run still needed (no Java/firebase-tools on this machine).
+- az-test.py: 70/70 PASS (was 67/70; 24, 27, 44 fixed).
+
+Still needs phone / console (see report):
+- Publish new firestore.rules to Firebase; create FIRST admins/{uid} doc in
+  Firebase console by hand (uid, role SUPER_ADMIN, active true, timestamps).
+- 2-phone test: photo visibility, group add/remove/leave, admin panel.
+- Support tickets in admin panel are still local-only (no cloud collection).

@@ -1,0 +1,5 @@
+Rabta package name preparation (do NOT publish yet)
+Current: applicationId com.aistudio.rabta.chat, namespace/package com.example
+Before first Play publish, choose brand first, then set e.g. com.<brand>.rabta
+Changing applicationId after publish is impossible; changing now means a new Firebase Android app + google-services.json + SHA-1/SHA-256, and old installs will not update over.
+Steps when brand is chosen: 1) rename namespace+packages 2) new Firebase Android app 3) signing key 4) test fresh install + login.

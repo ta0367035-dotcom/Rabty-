@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rabta Privacy Policy</title>
+</head>
+<body>
+<h1>Rabta Privacy Policy</h1>
+<p>Last updated: 30 December 2026</p>
+<p>This policy explains, in plain words, what data the Rabta app collects, why, which permissions it asks for, and how you can delete your account and data.</p>
+
+<h2>What Rabta collects</h2>
+<ul>
+<li><strong>Phone number.</strong> Your phone number is your Rabta identity. Sign-in is by a 6-digit SMS verification code (OTP) sent to that number through Firebase Authentication. There is no email or password login.</li>
+<li><strong>Profile.</strong> The display name, status/bio, country and profile photo reference you choose during setup or in Settings. Your profile is stored in Cloud Firestore. A directory record containing a SHA-256 hash of your phone number, your display name, your bio and, if it is a web link, your profile photo link is used so people who already have your number in their contacts can find you on Rabta.</li>
+<li><strong>Messages and status.</strong> Messages you send (including their text, type, time, delivery and read receipts, reactions and replies) and status updates you post are stored in Cloud Firestore so they can be delivered and synced. Status updates expire after 24 hours. Only the participants of a chat can open that chat in the app.</li>
+<li><strong>Contacts.</strong> Only if you grant the contacts permission. Rabta reads contact names and numbers on your phone to show who is on Rabta. For the directory lookup, contact phone numbers are converted to SHA-256 hashes before they are checked against the Rabta directory; your address book itself is not uploaded as a list of names and numbers.</li>
+<li><strong>Backup email (optional).</strong> Only if you add one. It is saved as a backup/recovery contact detail and is never used for login. In this version a backup email is saved but not yet verified, because email verification code sending is not set up yet; the app tells you this when you save it. If you add a backup email, type your own address in the usual form, for example name@example.com. That example only shows the address format; it is not a Rabta contact address.</li>
+<li><strong>Notification token.</strong> A Firebase Cloud Messaging (FCM) registration token for your device is stored with your profile in Firestore so notifications about new messages can be sent to your phone.</li>
+<li><strong>Support tickets.</strong> If you use Help &amp; Support inside the app, the name, optional email, phone number, category, subject and description you type are saved on your device and shown under My Tickets. In this version a support ticket is not sent to a server inbox, so never type your SMS verification code, password or backup passphrase into a ticket.</li>
+<li><strong>Data on your phone.</strong> Chats, contacts, call history, settings and tickets are also stored locally in the app on your device. Android cloud backup of the app data is switched off.</li>
+</ul>
+<p>Rabta does not sell your personal data.</p>
+
+<h2>How your data is used and who can see it</h2>
+<ul>
+<li>To sign you in with the SMS code, deliver messages and status updates, show delivery/read ticks, and send notifications.</li>
+<li>Your display name, bio and profile photo are shown to other Rabta users according to the visibility choices you make in Settings (for example profile photo and status visibility: everyone, my contacts, or nobody).</li>
+<li>Messages are visible to the people in that chat or group. Status updates are visible to the audience you choose, and the app records who viewed your status so you can see the viewer list.</li>
+<li>Rabta uses Google Firebase services (Authentication, Cloud Firestore and Cloud Messaging) to run sign-in, message delivery and notifications. Data stored in Firestore is processed by Google as part of providing those services.</li>
+<li>SIM calls and direct SMS are ordinary carrier calls and text messages made through your SIM card and mobile network, not internet calls. Rabta does not provide internet-based calling in this version. Your carrier may charge for SIM calls and SMS according to your plan.</li>
+</ul>
+
+<h2>Message protection — please read</h2>
+<p>Messages travel over a secure TLS connection to Firebase. Rabta does <strong>not</strong> yet protect messages device-to-device, so message text is stored as readable text (plaintext) in Cloud Firestore in order to deliver and sync it. Only the people in a chat can open that chat in the app, but Rabta does not claim that nobody else can read stored messages. Please keep this in mind before sending sensitive information.</p>
+<p>Your backup file (.rabtabak) is different: it is sealed on your phone with your own passphrase (PBKDF2 key derivation with AES-256-GCM), and only that passphrase can restore it. If you lose the passphrase, the backup cannot be opened. Never share your SMS verification code or backup passphrase with anyone; Rabta will never ask for them.</p>
+
+<h2>Permissions</h2>
+<p>Rabta asks for each permission only when you use the feature that needs it, and you can turn any permission off later in your phone Settings. Turning a permission off stops that feature, not the whole app.</p>
+<ul>
+<li><strong>Internet and network state:</strong> to sign in, send and receive messages, and check whether you are online.</li>
+<li><strong>Contacts:</strong> to find which of your contacts are on Rabta, as described above.</li>
+<li><strong>Camera:</strong> to take a photo inside the app when you tap the camera button. Photos and videos you pick from your gallery use the Android photo picker, so Rabta does not need storage permission.</li>
+<li><strong>Microphone:</strong> to record voice notes when you hold the microphone button.</li>
+<li><strong>Notifications and vibrate:</strong> to alert you about new messages.</li>
+<li><strong>Phone state and call phone:</strong> to detect your SIM cards (including dual-SIM) and to place a SIM call when you tap call.</li>
+<li><strong>Send SMS:</strong> to send a direct SMS through your SIM when you choose Direct SMS. Rabta does not ask for permission to read your SMS inbox or your location.</li>
+</ul>
+
+<h2>Your choices and deleting your data</h2>
+<ul>
+<li>You can change your profile name, bio and photo, and your profile-photo and status visibility, in Settings.</li>
+<li>You can delete individual chats and messages in the app, and status updates expire automatically after 24 hours.</li>
+<li><strong>Delete your account:</strong> open Settings, then Account &amp; Security, then Delete My Account, and confirm. This deletes your cloud profile, your directory record and your Firebase sign-in account, and wipes the app data stored on your phone. If cloud deletion cannot finish because Firebase needs a recent sign-in, the app tells you; sign in again with the SMS code and repeat the deletion.</li>
+<li>Deleting your account does not remove copies of messages already delivered to other people, which remain in their chats on their devices.</li>
+<li>Removing the app from your phone deletes the local app data on that phone, but does not by itself delete your cloud profile; use Delete My Account in the app for that.</li>
+</ul>
+
+<h2>Contact and support</h2>
+<p>Rabta does not publish a support email address, and the personal phone number and email of the app owner are never published. Help is inside the app: open Settings, then Help &amp; Support, where you will find self-help guides for SMS code problems, dual-SIM calls and direct SMS, message protection, and backup and restore, and a form to record a support ticket under My Tickets. As explained above, in this version that ticket is saved on your device and is not sent to a server inbox. For account and data deletion, use Delete My Account inside the app as described in this policy; no email request is needed.</p>
+
+<h2>Changes to this policy</h2>
+<p>If what Rabta collects or how it is used changes, this page will be updated and the date at the top will change. Important changes, such as a change in how messages are protected, will also be explained inside the app.</p>
+</body>
+</html>

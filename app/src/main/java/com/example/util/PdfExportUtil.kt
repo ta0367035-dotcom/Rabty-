@@ -57,7 +57,7 @@ object PdfExportUtil {
             val dateStr = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault()).format(Date())
             paint.color = Color.rgb(220, 240, 225)
             paint.textSize = 10f
-            canvas.drawText("Chat: $chatTitle | Exported: $dateStr | End-to-End Encrypted", 30f, 90f, paint)
+            canvas.drawText("Chat: $chatTitle | Exported: $dateStr ", 30f, 90f, paint)
 
             // Gold divider
             paint.color = Color.rgb(212, 175, 55)
@@ -121,7 +121,7 @@ object PdfExportUtil {
             paint.color = Color.GRAY
             paint.textSize = 9f
             paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
-            canvas.drawText("🔒 End-to-End Encrypted Verification Hash: 9fa2-8b71-d034-e4c7", 30f, 822f, paint)
+            canvas.drawText("🔒 Rabta chat export", 30f, 822f, paint)
             canvas.drawText("RABTA Communications Security", 420f, 822f, paint)
 
             pdfDocument.finishPage(page)
@@ -140,7 +140,7 @@ object PdfExportUtil {
                     appendLine("% RABTA (رابطہ) — Official Chat Transcript")
                     appendLine("% Chat: $chatTitle")
                     appendLine("% Exported: ${SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault()).format(Date())}")
-                    appendLine("% End-to-End Encrypted Verification Hash: 9fa2-8b71-d034-e4c7")
+                    appendLine("% Rabta chat export")
                     appendLine()
                     for (msg in messages) {
                         appendLine("[${msg.timestamp}] ${if (msg.isFromMe) "You" else msg.senderName}: ${msg.content}")
@@ -159,26 +159,45 @@ object PdfExportUtil {
     }
 
     fun openOrSharePdf(context: Context, pdfFile: File) {
+        shareFileViaFileProvider(
+            context = context,
+            file = pdfFile,
+            mimeType = "application/pdf",
+            chooserTitle = "Download / Share PDF Transcript",
+            subject = "RABTA Chat Transcript - PDF Download",
+            text = "Here is the downloaded PDF transcript from RABTA (رابطہ)."
+        )
+    }
+
+    fun shareFileViaFileProvider(
+        context: Context,
+        file: File,
+        mimeType: String,
+        chooserTitle: String,
+        subject: String,
+        text: String
+    ) {
         try {
             val uri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
-                pdfFile
+                file
             )
 
             val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "application/pdf"
+                type = mimeType
                 putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "RABTA Chat Transcript - PDF Download")
-                putExtra(Intent.EXTRA_TEXT, "Here is the downloaded PDF transcript from RABTA (رابطہ).")
+                putExtra(Intent.EXTRA_SUBJECT, subject)
+                putExtra(Intent.EXTRA_TEXT, text)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
 
-            val chooser = Intent.createChooser(shareIntent, "Download / Share PDF Transcript")
-            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val chooser = Intent.createChooser(shareIntent, chooserTitle).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
             context.startActivity(chooser)
         } catch (e: Exception) {
-            Toast.makeText(context, "Saved PDF to ${pdfFile.name}: ${e.message}", Toast.LENGTH_LONG).show()
+            Toast.makeText(context, "Saved locally to ${file.name}: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 }
