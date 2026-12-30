@@ -36,10 +36,8 @@ jobs:
           if [ ! -f .env ] && [ -f .env.example ]; then
             cp .env.example .env
           fi
-          if ! grep -q '^kotlin-android' gradle/libs.versions.toml; then
-            sed -i '/^\[plugins\]/a kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }' gradle/libs.versions.toml
-          fi
-          grep -A 8 '^\[plugins\]' gradle/libs.versions.toml
+          sed -i '/kotlin\.android/d' build.gradle.kts app/build.gradle.kts
+          grep -n plugins -A 8 build.gradle.kts app/build.gradle.kts
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
