@@ -7,3 +7,18 @@ plugins {
   alias(libs.plugins.secrets) apply false
   alias(libs.plugins.google.services) apply false
 }
+
+// Surface build failure as a GitHub Actions annotation so it is readable via API.
+gradle.buildFinished {
+  val failure = this.failure
+  if (failure != null) {
+    var cause: Throwable? = failure
+    var depth = 0
+    while (cause != null && depth < 6) {
+      val msg = (cause.message ?: cause.toString()).replace("\n", " | ").take(900)
+      println("::error::BUILDFAIL[$depth] $msg")
+      cause = cause.cause
+      depth++
+    }
+  }
+}
