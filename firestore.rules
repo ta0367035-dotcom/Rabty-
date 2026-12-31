@@ -394,6 +394,55 @@ service cloud.firestore {
                          isValidId(messageId) &&
                          existing().senderId == request.auth.uid &&
                          isChatMember(chatId);
+        match /poll_votes/{voterUid} {
+          allow get, list: if isActiveAccount() && isChatMember(chatId);
+          allow create, update: if isActiveAccount() && isChatMember(chatId) &&
+                                   voterUid == request.auth.uid &&
+                                   incoming().voterUid == request.auth.uid &&
+                                   incoming().optionIndex is int &&
+                                   incoming().optionIndex >= 0 && incoming().optionIndex <= 5;
+          allow delete: if isActiveAccount() && voterUid == request.auth.uid;
+        }
+      }
+    }
+
+
+    // Encrypted media chunks (voice/photo/video/document/status media).
+    // Ciphertext only; the key travels inside the encrypted message/status
+    // descriptor. Owner creates/deletes, audience or EVERYONE reads.
+    match /media_blobs/{mediaId} {
+      allow get: if isActiveAccount() && isValidId(mediaId) &&
+                    (resource == null || request.auth.uid in existing().audienceUids ||
+                     existing().visibility == 'EVERYONE');
+      allow list: if false;
+      allow create: if isActiveAccount() && isValidId(mediaId) &&
+                       incoming().ownerUid == request.auth.uid &&
+                       request.auth.uid in incoming().audienceUids &&
+                       incoming().audienceUids.size() >= 1 &&
+                       incoming().audienceUids.size() <= 200 &&
+                       incoming().visibility in ['PARTICIPANTS','EVERYONE','MY_CONTACTS','NOBODY'] &&
+                       incoming().chunkCount is int &&
+                       incoming().chunkCount >= 1 && incoming().chunkCount <= 40 &&
+                       incoming().sizeBytes is int &&
+                       incoming().sizeBytes >= 1 && incoming().sizeBytes <= 8388608 &&
+                       incoming().keys().hasOnly(['mediaId','ownerUid','audienceUids','visibility','kind','mimeType','sizeBytes','chunkCount','durationSeconds','expiresAtEpoch','createdAt','updatedAt']);
+      allow update: if false;
+      allow delete: if isActiveAccount() && existing().ownerUid == request.auth.uid;
+
+      match /chunks/{chunkId} {
+        allow get, list: if isActiveAccount() &&
+                            (request.auth.uid in existing().audienceUids ||
+                             existing().visibility == 'EVERYONE');
+        allow create: if isActiveAccount() &&
+                         incoming().ownerUid == request.auth.uid &&
+                         request.auth.uid in incoming().audienceUids &&
+                         incoming().index is int &&
+                         incoming().index >= 0 && incoming().index <= 39 &&
+                         incoming().data is string &&
+                         incoming().data.size() <= 850000 &&
+                         incoming().keys().hasOnly(['index','data','ownerUid','audienceUids','visibility','createdAt']);
+        allow update: if false;
+        allow delete: if isActiveAccount() && existing().ownerUid == request.auth.uid;
       }
     }
 
