@@ -299,6 +299,50 @@ class UserProfileRepository(
         }
     }
 
+    /**
+     * Clears this account's FCM token in Firestore so the push worker stops
+     * sending to this phone after sign-out. Must be called while still
+     * signed in (the rules only let the owner write users/{uid}).
+     */
+    suspend fun clearFcmToken(): Result<Boolean> {
+        val uid = auth.currentUser?.uid ?: return Result.success(false)
+        val docRef = db.collection(COLLECTION_USERS).document(uid)
+        return try {
+            val existing = docRef.get().await()
+            if (!existing.exists() || existing.getString("fcmToken").isNullOrBlank()) {
+                Result.success(true)
+            } else {
+                docRef.update(
+                    mapOf(
+                        "fcmToken" to "",
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+                Result.success(true)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /** Removes the phone-hash directory entry for [phoneNumber], if any. */
+    suspend fun deleteDirectoryEntry(phoneNumber: String): Result<Boolean> {
+        if (auth.currentUser == null) return Result.success(false)
+        val normalizedE164 = PhoneNumberHelper.normalizeToE164(phoneNumber)
+            ?: return Result.success(false)
+        val phoneHash = PhoneNumberHelper.sha256Hex(normalizedE164)
+        return try {
+            db.collection(COLLECTION_DIRECTORY).document(phoneHash).delete().await()
+            Result.success(true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     data class DirectoryLookupResult(
         val uid: String,
         val displayName: String,
@@ -401,28 +445,58 @@ class UserProfileRepository(
         }
     }
 
+    /**
+     * Deletes the directory entry, the users/{uid} profile (which also
+     * removes the stored FCM token) and finally the Firebase Auth user.
+     * Every step's failure is reported, never swallowed: if the profile
+     * could not be deleted the Auth user is kept so the user can sign in
+     * again and retry, instead of orphaning a profile nobody can remove.
+     */
     suspend fun deleteCloudAccount(phoneNumber: String): Result<Unit> {
         val currentUser = auth.currentUser ?: return Result.success(Unit)
         val uid = currentUser.uid
-        return try {
-            val normalizedE164 = PhoneNumberHelper.normalizeToE164(phoneNumber)
-                ?: PhoneNumberHelper.normalizeToE164(currentUser.phoneNumber.orEmpty())
-            if (normalizedE164 != null) {
-                val phoneHash = PhoneNumberHelper.sha256Hex(normalizedE164)
-                runCatching {
-                    db.collection(COLLECTION_DIRECTORY).document(phoneHash).delete().await()
-                }
+        val failures = mutableListOf<String>()
+        val normalizedE164 = PhoneNumberHelper.normalizeToE164(phoneNumber)
+            ?: PhoneNumberHelper.normalizeToE164(currentUser.phoneNumber.orEmpty())
+        if (normalizedE164 != null) {
+            val phoneHash = PhoneNumberHelper.sha256Hex(normalizedE164)
+            try {
+                db.collection(COLLECTION_DIRECTORY).document(phoneHash).delete().await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failures += "directory entry (${e.localizedMessage ?: "delete failed"})"
             }
-            runCatching {
-                db.collection(COLLECTION_USERS).document(uid).delete().await()
-            }
-            currentUser.delete().await()
-            Result.success(Unit)
+        }
+        var profileDeleted = false
+        try {
+            db.collection(COLLECTION_USERS).document(uid).delete().await()
+            profileDeleted = true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, "$COLLECTION_USERS/$uid", auth)
-            Result.failure(e)
+            failures += "cloud profile (${e.localizedMessage ?: "delete failed"})"
+        }
+        if (profileDeleted) {
+            try {
+                currentUser.delete().await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Usually ERROR_REQUIRES_RECENT_LOGIN: profile/directory are
+                // gone, but the Auth user remains until a fresh OTP sign-in.
+                failures += "login account (${e.localizedMessage ?: "sign in again and retry delete"})"
+            }
+        }
+        return if (failures.isEmpty()) {
+            Result.success(Unit)
+        } else {
+            Result.failure(
+                IllegalStateException(
+                    "Could not delete: " + failures.joinToString("; ") +
+                        ". Sign in again and retry Delete Account."
+                )
+            )
         }
     }
 

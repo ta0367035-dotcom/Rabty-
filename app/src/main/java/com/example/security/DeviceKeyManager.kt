@@ -33,16 +33,36 @@ class DeviceKeyManager(context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    @Volatile
-    private var cached: KeyPair? = null
-
+    // The cache is shared by every DeviceKeyManager instance in the process
+    // (repository, chat repository, ...). A per-instance cache would keep
+    // the private key alive in memory after a wipe, and the next account
+    // signed in on this process would silently re-publish the old key.
     @Synchronized
     fun keyPair(): KeyPair {
-        cached?.let { return it }
+        sharedCached?.let { return it }
         val loaded = loadStoredKeyPair()
         val pair = loaded ?: generateAndStoreKeyPair()
-        cached = pair
+        sharedCached = pair
         return pair
+    }
+
+    /**
+     * Permanently destroys this install's identity keys: the wrapped
+     * private key in preferences, the Android KeyStore wrap key, and the
+     * in-memory copy shared by all instances. The next keyPair() call
+     * generates a fresh identity; messages encrypted to the old key can
+     * no longer be read on this phone.
+     */
+    @Synchronized
+    fun wipeKeys() {
+        sharedCached = null
+        runCatching { prefs.edit().clear().commit() }
+        runCatching {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (keyStore.containsAlias(WRAP_KEY_ALIAS)) {
+                keyStore.deleteEntry(WRAP_KEY_ALIAS)
+            }
+        }
     }
 
     fun publicKeyBase64(): String =
@@ -108,6 +128,9 @@ class DeviceKeyManager(context: Context) {
     }
 
     companion object {
+        @Volatile
+        private var sharedCached: KeyPair? = null
+
         const val PREFS_NAME = "rabta_device_keys"
         private const val KEY_WRAPPED_PRIVATE = "wrapped_private_key"
         private const val KEY_WRAP_IV = "wrap_iv"

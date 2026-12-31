@@ -25,6 +25,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.backup.EncryptedBackupManager
 import com.example.ui.RabtaViewModel
 import com.example.ui.theme.RabtaGold
 import com.example.ui.theme.RabtaGreenPrimary
@@ -42,16 +43,17 @@ fun BackupScreen(viewModel: RabtaViewModel) {
     val feedback by viewModel.backupFeedback.collectAsState()
     val currentUser by viewModel.repository.currentUser.collectAsState()
     val prefs by viewModel.repository.userPreferences.collectAsState()
-    val backupEmailVerified by viewModel.backupEmailVerified.collectAsState()
     val backupEmailNotice by viewModel.backupEmailVerificationNotice.collectAsState()
 
     var backupEmail by remember(prefs.backupEmail) {
         mutableStateOf(prefs.backupEmail.ifBlank { currentUser.email })
     }
     var encryptionKey by remember { mutableStateOf("") }
-    var backupVideos by remember { mutableStateOf(true) }
-    var backupAudio by remember { mutableStateOf(true) }
-    var backupDocuments by remember { mutableStateOf(true) }
+    var confirmEncryptionKey by remember { mutableStateOf("") }
+    // One honest switch: Rabta has no media-file storage yet, so a backup
+    // can only include media *details* (type/duration/size/reference),
+    // never the actual photo/video/voice/document file.
+    var includeMediaDetails by remember { mutableStateOf(true) }
     val vaultFile = remember(backupStatus, isBackingUp) {
         viewModel.repository.getDefaultBackupFile()?.takeIf { it.exists() }
     }
@@ -60,7 +62,7 @@ fun BackupScreen(viewModel: RabtaViewModel) {
     ) { uri ->
         if (uri != null) {
             if (encryptionKey.trim().length < 6) {
-                Toast.makeText(context, "Enter your backup decryption key first, then pick .rabtabak", Toast.LENGTH_LONG).show()
+                Toast.makeText(context, "Enter your backup passphrase first, then pick .rabtabak", Toast.LENGTH_LONG).show()
             } else {
                 viewModel.restoreEncryptedBackupFromUri(context, uri, encryptionKey)
             }
@@ -171,12 +173,11 @@ fun BackupScreen(viewModel: RabtaViewModel) {
 
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = if (backupEmailVerified) {
-                                "Backup email verified."
-                            } else {
-                                backupEmailNotice
-                                    ?: "Email verification is coming soon — a saved backup email is not verified yet and is never used for login."
-                            },
+                            // Email verification is not implemented (no code
+                            // is ever sent), so never claim "verified" here
+                            // even if a stale flag says so.
+                            text = backupEmailNotice
+                                ?: "This email is only saved on this phone. It is not verified, no code is sent to it, and it is never used for login or recovery.",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -185,10 +186,33 @@ fun BackupScreen(viewModel: RabtaViewModel) {
                         OutlinedTextField(
                             value = encryptionKey,
                             onValueChange = { encryptionKey = it },
-                            label = { Text("Backup Passphrase / 64-char Key (min 6 chars)") },
+                            label = { Text("Backup Passphrase (min 10 chars, letters + number/symbol)") },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth().testTag("backup_passphrase_input")
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = confirmEncryptionKey,
+                            onValueChange = { confirmEncryptionKey = it },
+                            label = { Text("Confirm Passphrase (only for creating a backup)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            isError = confirmEncryptionKey.isNotEmpty() &&
+                                confirmEncryptionKey != encryptionKey,
+                            supportingText = {
+                                if (confirmEncryptionKey.isNotEmpty() &&
+                                    confirmEncryptionKey != encryptionKey
+                                ) {
+                                    Text("Passphrases do not match")
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth().testTag("backup_passphrase_confirm_input")
+                        )
+                        Text(
+                            text = "Write this passphrase down somewhere safe. Without it the backup cannot be opened — Rabta cannot recover it for you.",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
 
                         if (isBackingUp) {
@@ -206,13 +230,19 @@ fun BackupScreen(viewModel: RabtaViewModel) {
                                     val cleanEmail = backupEmail.trim()
                                     if (cleanEmail.isNotBlank() && !android.util.Patterns.EMAIL_ADDRESS.matcher(cleanEmail).matches()) {
                                         Toast.makeText(context, "Enter a valid Backup Email ID or leave blank", Toast.LENGTH_SHORT).show()
-                                    } else if (encryptionKey.trim().length < 6) {
-                                        Toast.makeText(context, "Enter at least 6 characters for backup encryption key", Toast.LENGTH_SHORT).show()
+                                    } else if (EncryptedBackupManager.passphraseProblem(encryptionKey) != null) {
+                                        Toast.makeText(
+                                            context,
+                                            EncryptedBackupManager.passphraseProblem(encryptionKey),
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    } else if (confirmEncryptionKey != encryptionKey) {
+                                        Toast.makeText(context, "Confirm passphrase does not match. Type the same passphrase again.", Toast.LENGTH_LONG).show()
                                     } else {
                                         viewModel.createEncryptedBackup(
                                             passphrase = encryptionKey,
                                             backupEmail = cleanEmail,
-                                            includeMediaMetadata = backupVideos || backupAudio || backupDocuments
+                                            includeMediaMetadata = includeMediaDetails
                                         )
                                     }
                                 },
@@ -228,7 +258,7 @@ fun BackupScreen(viewModel: RabtaViewModel) {
                             OutlinedButton(
                                 onClick = {
                                     if (encryptionKey.trim().length < 6) {
-                                        Toast.makeText(context, "Enter your backup decryption key", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(context, "Enter your backup passphrase", Toast.LENGTH_SHORT).show()
                                     } else {
                                         viewModel.restoreEncryptedBackup(encryptionKey)
                                     }
@@ -267,7 +297,7 @@ fun BackupScreen(viewModel: RabtaViewModel) {
                         OutlinedButton(
                             onClick = {
                                 if (encryptionKey.trim().length < 6) {
-                                    Toast.makeText(context, "Enter your backup decryption key (min 6 chars) first", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "Enter your backup passphrase first", Toast.LENGTH_SHORT).show()
                                 } else {
                                     importVaultLauncher.launch(arrayOf("*/*"))
                                 }
@@ -295,7 +325,7 @@ fun BackupScreen(viewModel: RabtaViewModel) {
                         Column {
                             Text("Passphrase-Protected Backup", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Color(0xFFB45309))
                             Text(
-                                "Your .rabtabak vault is sealed locally with PBKDF2-HMAC-SHA256 (100k rounds) + AES-256-GCM + SHA-256 integrity tag. Only your passphrase can restore it.",
+                                "Your .rabtabak vault is sealed locally with PBKDF2-HMAC-SHA256 (310k rounds) + AES-256-GCM + SHA-256 integrity tag. Only your passphrase can restore it. Chats, contacts, group members, disappearing-message timers, settings and profile are included.",
                                 fontSize = 12.sp
                             )
                         }
@@ -307,18 +337,19 @@ fun BackupScreen(viewModel: RabtaViewModel) {
                 Card(shape = RoundedCornerShape(14.dp)) {
                     Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text("Include Videos Metadata", fontSize = 14.sp)
-                            Switch(checked = backupVideos, onCheckedChange = { backupVideos = it })
-                        }
-                        HorizontalDivider()
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text("Include Voice Notes", fontSize = 14.sp)
-                            Switch(checked = backupAudio, onCheckedChange = { backupAudio = it })
-                        }
-                        HorizontalDivider()
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text("Include Documents", fontSize = 14.sp)
-                            Switch(checked = backupDocuments, onCheckedChange = { backupDocuments = it })
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Include Media Details", fontSize = 14.sp)
+                                Text(
+                                    "Photo/video/voice/document type, duration and size. The actual media files are not in the backup yet, so they will not come back on a new phone.",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = includeMediaDetails,
+                                onCheckedChange = { includeMediaDetails = it },
+                                modifier = Modifier.testTag("backup_include_media_details")
+                            )
                         }
                     }
                 }

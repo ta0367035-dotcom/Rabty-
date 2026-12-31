@@ -1,6 +1,9 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -31,6 +34,8 @@ import com.example.model.CallType
 import com.example.ui.RabtaViewModel
 import com.example.ui.components.RabtaOutlinedNumberField
 import com.example.ui.components.setTextProgrammatically
+import com.example.util.DeviceCallEntry
+import com.example.util.DeviceCallLog
 import com.example.ui.theme.*
 
 @Composable
@@ -46,9 +51,42 @@ fun CallsScreen(
     var showMissedOnly by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
 
+    // Real incoming/missed calls and real talk duration only exist in the
+    // phone's own call log. Without READ_CALL_LOG we say so plainly
+    // instead of inventing entries.
+    var callLogPermission by remember {
+        mutableStateOf(DeviceCallLog.hasPermission(context))
+    }
+    var deviceCalls by remember { mutableStateOf<List<DeviceCallEntry>>(emptyList()) }
+    fun reloadDeviceCalls() {
+        callLogPermission = DeviceCallLog.hasPermission(context)
+        deviceCalls = if (callLogPermission) DeviceCallLog.readRecent(context) else emptyList()
+    }
+    LaunchedEffect(Unit) { reloadDeviceCalls() }
+    val callLogPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            reloadDeviceCalls()
+        } else {
+            Toast.makeText(
+                context,
+                "Call-log permission is needed to show incoming/missed calls and real duration",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
     val filteredCalls = remember(calls, showMissedOnly) {
         if (showMissedOnly) calls.filter { it.direction == CallDirection.MISSED } else calls
     }
+    val filteredDeviceCalls = remember(deviceCalls, showMissedOnly) {
+        if (showMissedOnly) {
+            deviceCalls.filter { it.direction == CallDirection.MISSED }
+        } else deviceCalls
+    }
+    val missedCount = deviceCalls.count { it.direction == CallDirection.MISSED } +
+        calls.count { it.direction == CallDirection.MISSED }
 
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
@@ -160,7 +198,7 @@ fun CallsScreen(
                             onClick = { showClearConfirm = true },
                             modifier = Modifier.testTag("btn_clear_call_log")
                         ) {
-                            Text("Clear", fontSize = 12.sp, color = RabtaCallRed)
+                            Text(RabtaStrings.get("clear", language), fontSize = 12.sp, color = RabtaCallRed)
                         }
                     }
                 }
@@ -168,32 +206,84 @@ fun CallsScreen(
                     FilterChip(
                         selected = !showMissedOnly,
                         onClick = { showMissedOnly = false },
-                        label = { Text("All (${calls.size})", fontSize = 12.sp) },
+                        label = { Text("${RabtaStrings.get("all", language)} (${calls.size + deviceCalls.size})", fontSize = 12.sp) },
                         modifier = Modifier.testTag("chip_calls_all")
                     )
                     FilterChip(
                         selected = showMissedOnly,
                         onClick = { showMissedOnly = true },
-                        label = { Text("Missed (${calls.count { it.direction == CallDirection.MISSED }})", fontSize = 12.sp) },
+                        label = { Text("${RabtaStrings.get("missed", language)} ($missedCount)", fontSize = 12.sp) },
                         modifier = Modifier.testTag("chip_calls_missed")
                     )
                 }
             }
 
-            if (filteredCalls.isEmpty()) {
+            if (!callLogPermission) {
                 item {
-                    Box(
-                        modifier = Modifier.fillMaxWidth().padding(28.dp),
-                        contentAlignment = Alignment.Center
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = RabtaSimAmber.copy(alpha = 0.10f)
+                        ),
+                        modifier = Modifier.fillMaxWidth().testTag("card_call_log_permission")
                     ) {
-                        Text(
-                            text = if (showMissedOnly) "No missed calls" else "No recent calls yet",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 13.sp
-                        )
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                "Incoming & missed calls need permission",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp
+                            )
+                            Text(
+                                "Rabta can only show real incoming/missed SIM calls and " +
+                                    "real call duration from your phone's call log. " +
+                                    "Allow call-log permission to see them here.",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Button(
+                                onClick = {
+                                    callLogPermLauncher.launch(Manifest.permission.READ_CALL_LOG)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = RabtaGreenPrimary),
+                                modifier = Modifier.testTag("btn_allow_call_log")
+                            ) { Text("Allow Call Log") }
+                        }
                     }
                 }
-            } else {
+            }
+
+            if (filteredDeviceCalls.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "Phone call log (SIM)",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                items(filteredDeviceCalls, key = { "device_${it.id}" }) { entry ->
+                    DeviceCallRow(
+                        entry = entry,
+                        onSimCall = { viewModel.promptSimCall(entry.name, entry.number) },
+                        onDirectSms = { viewModel.promptSimSms(entry.name, entry.number) },
+                        onInternetCall = {
+                            viewModel.startCall(entry.name, entry.number, CallType.AUDIO)
+                        }
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                }
+            }
+
+            if (filteredCalls.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "SIM calls started from Rabta",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 items(filteredCalls, key = { it.id }) { call ->
                     CallRecordRow(
                         call = call,
@@ -203,6 +293,26 @@ fun CallsScreen(
                         onDirectSms = { viewModel.promptSimSms(call.contactName, call.contactPhone) }
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                }
+            }
+
+            if (filteredCalls.isEmpty() && filteredDeviceCalls.isEmpty()) {
+                item {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().padding(28.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = when {
+                                showMissedOnly && callLogPermission -> "No missed calls"
+                                showMissedOnly ->
+                                    "Allow call-log permission above to see missed calls"
+                                else -> "No recent calls yet"
+                            },
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 13.sp
+                        )
+                    }
                 }
             }
         }
@@ -302,7 +412,7 @@ fun CallsScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showNewCallDialog = false }) { Text("Cancel") }
+                TextButton(onClick = { showNewCallDialog = false }) { Text(RabtaStrings.get("cancel", language)) }
             }
         )
     }
@@ -311,7 +421,7 @@ fun CallsScreen(
         AlertDialog(
             onDismissRequest = { showClearConfirm = false },
             title = { Text("Clear Call Log?", fontWeight = FontWeight.Bold) },
-            text = { Text("Remove all recent voice, video, and SIM call history entries from this device?") },
+            text = { Text("Remove the SIM calls started from Rabta from this list? Your phone call log is not deleted.") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -323,7 +433,7 @@ fun CallsScreen(
                 ) { Text("Clear All") }
             },
             dismissButton = {
-                TextButton(onClick = { showClearConfirm = false }) { Text("Cancel") }
+                TextButton(onClick = { showClearConfirm = false }) { Text(RabtaStrings.get("cancel", language)) }
             }
         )
     }
@@ -389,8 +499,19 @@ fun CallRecordRow(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 val simTag = call.simSlotUsed?.let { "SIM ${it + 1}" } ?: if (call.type == CallType.SIM_CALL) "SIM" else "Internet call"
+                // Real start time is encoded in the record id
+                // (call_<epochMillis>); the stored label used to stay
+                // "Just now" forever and duration was always a fake 45s,
+                // so neither is shown. Talk duration for a SIM call is
+                // only in the phone call log above.
+                val startedEpoch = call.id.removePrefix("call_").toLongOrNull() ?: 0L
+                val timeLabel = if (startedEpoch > 0L) {
+                    DeviceCallLog.formatCallTime(startedEpoch)
+                } else {
+                    call.timestamp
+                }
                 Text(
-                    text = "${call.timestamp} • $simTag",
+                    text = "$timeLabel • $simTag • duration in phone call log",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -413,6 +534,84 @@ fun CallRecordRow(
                 IconButton(onClick = onAudioCall) {
                     Icon(Icons.Default.Call, contentDescription = "Internet voice call (coming soon)", tint = RabtaGreenPrimary)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun DeviceCallRow(
+    entry: DeviceCallEntry,
+    onSimCall: () -> Unit,
+    onDirectSms: () -> Unit,
+    onInternetCall: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onSimCall)
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(46.dp)
+                .clip(CircleShape)
+                .background(
+                    if (entry.direction == CallDirection.MISSED) {
+                        RabtaCallRed.copy(alpha = 0.85f)
+                    } else RabtaSimBlue
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = when (entry.direction) {
+                    CallDirection.INCOMING -> Icons.Default.CallReceived
+                    CallDirection.OUTGOING -> Icons.Default.CallMade
+                    CallDirection.MISSED -> Icons.Default.CallMissed
+                },
+                contentDescription = entry.typeLabel,
+                tint = Color.White
+            )
+        }
+
+        Spacer(modifier = Modifier.width(12.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = entry.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            if (entry.number.isNotBlank() && entry.number != entry.name) {
+                Text(
+                    text = entry.number,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = "${entry.typeLabel} • ${DeviceCallLog.formatCallTime(entry.dateEpoch)} • " +
+                    DeviceCallLog.formatDuration(entry.durationSeconds, entry.direction),
+                fontSize = 12.sp,
+                color = if (entry.direction == CallDirection.MISSED) {
+                    RabtaCallRed
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
+        }
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onDirectSms) {
+                Icon(Icons.Default.Sms, contentDescription = "Direct SMS", tint = RabtaSimAmber)
+            }
+            IconButton(onClick = onInternetCall) {
+                Icon(
+                    Icons.Default.Call,
+                    contentDescription = "Internet voice call (coming soon)",
+                    tint = RabtaGreenPrimary
+                )
+            }
+            IconButton(onClick = onSimCall) {
+                Icon(Icons.Default.PhoneInTalk, contentDescription = "SIM Dial", tint = RabtaSimBlue)
             }
         }
     }

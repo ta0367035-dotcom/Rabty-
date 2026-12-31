@@ -212,7 +212,7 @@ fun AboutScreen(
                 AboutInfoCard(
                     icon = Icons.Outlined.Lock,
                     title = "Message Privacy",
-                    body = "Messages are protected in transit via Firebase. Device-to-device encryption is not available yet. Message text is stored in Cloud Firestore so it can be delivered to the other person. Your encrypted backup file is protected by your own passphrase (PBKDF2 + AES-256-GCM)."
+                    body = "Message text is encrypted on your phone (AES-256-GCM, with the message key wrapped for each participant's device key) before it is stored in Cloud Firestore, so the stored message is ciphertext, not readable text. This has not yet been verified end-to-end on two real phones. Metadata - who is in a chat, sender name, message time and type - is visible to the server. Chats stored on this phone are in a plain (unencrypted) local database, protected by Android app storage and your phone lock/PIN. Backup files are encrypted with your own passphrase (PBKDF2 + AES-256-GCM). If you reinstall Rabta or change phone, old messages may not open because the device key changes."
                 )
             }
 
@@ -290,7 +290,11 @@ fun AboutScreen(
             title = { Text("Rabta Privacy Policy", fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "1. Messages are protected in transit via Firebase. Device-to-device encryption is not available yet. Message text is stored in Cloud Firestore for delivery.\n2. Backups are encrypted on your device with your own passphrase.\n3. Rabta never sells personal contacts, phone numbers, or metadata.\n4. Media selection uses the zero-permission Android Photo Picker.\n5. You may delete your account and data anytime from Account & Security.",
+                    "1. Message text is encrypted on your phone (AES-256-GCM, with the message key wrapped for each participant's device key) before it is stored in Cloud Firestore, so the stored message is ciphertext, not readable text. This has not yet been verified end-to-end on two real phones. Metadata - who is in a chat, sender name, message time and type - is visible to the server. Chats stored on this phone are in a plain (unencrypted) local database, protected by Android app storage and your phone lock/PIN. Backup files are encrypted with your own passphrase (PBKDF2 + AES-256-GCM). If you reinstall Rabta or change phone, old messages may not open because the device key changes.
+2. Backups are encrypted on your device with your own passphrase.
+3. Rabta never sells personal contacts, phone numbers, or metadata.
+4. Media selection uses the zero-permission Android Photo Picker.
+5. You may delete your account and data anytime from Account & Security.",
                     fontSize = 13.sp,
                     lineHeight = 19.sp
                 )

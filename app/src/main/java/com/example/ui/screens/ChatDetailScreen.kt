@@ -6,7 +6,11 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.net.Uri
+import android.os.Bundle
 import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -55,6 +59,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.data.RabtaAiService
+import com.example.firebase.FirestoreChatRepository
 import com.example.localization.AppLanguage
 import com.example.localization.RabtaStrings
 import com.example.model.*
@@ -62,9 +67,21 @@ import com.example.ui.RabtaViewModel
 import com.example.ui.Screen
 import com.example.ui.theme.*
 import com.example.util.PdfExportUtil
+import com.example.util.PreparedRabtaMedia
+import com.example.util.RabtaMediaDescriptor
+import com.example.util.RabtaMediaLimits
+import com.example.util.RabtaMediaTransfer
+import com.example.util.VoiceNotePlayer
+import com.example.util.VoiceNoteRecorder
 import java.io.File
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -102,7 +119,8 @@ fun ChatDetailScreen(
         ?: Conversation(id = chatId, title = "Rabta Chat")
     val messageList = uiState.messages
 
-    val targetPhone = chat.recipientPhone.ifEmpty { "+92 301 9876543" }
+    // No invented fallback number: blank stays blank, SIM sheet asks for a number.
+    val targetPhone = chat.recipientPhone
     val cleanTargetPhone = targetPhone.replace(" ", "")
     val matchingContact = remember(contacts, chat.title, cleanTargetPhone, chat.type, chat.isAiBot) {
         if (chat.type != ConversationType.DIRECT || chat.isAiBot) null
@@ -149,29 +167,208 @@ fun ChatDetailScreen(
     var replyingToMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var fullscreenImageUrl by remember { mutableStateOf<String?>(null) }
     var playingVoiceId by remember { mutableStateOf<String?>(null) }
+    var voicePaused by remember { mutableStateOf(false) }
+    var voicePositionMs by remember { mutableIntStateOf(0) }
+    var voiceDurationMs by remember { mutableIntStateOf(0) }
+    var mediaBusyLabel by remember { mutableStateOf<String?>(null) }
+    var mediaError by remember { mutableStateOf<String?>(null) }
+    var pendingMediaRetry by remember { mutableStateOf<PendingMediaSend?>(null) }
+    var downloadingMediaIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var mediaCacheVersion by remember { mutableIntStateOf(0) }
+    var showNonUserDialog by remember { mutableStateOf(false) }
+    var translateConfirmMessage by remember { mutableStateOf<ChatMessage?>(null) }
 
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
+    val voiceRecorder = remember { VoiceNoteRecorder(context.applicationContext) }
+    val chatRemote = remember {
+        runCatching { FirestoreChatRepository(context.applicationContext) }.getOrNull()
+    }
+    val myUid = remember(chatRemote) { chatRemote?.currentUid() }
+
+    DisposableEffect(chatId) {
+        onDispose {
+            voiceRecorder.cancel()
+            VoiceNotePlayer.stop()
+        }
+    }
+
+    fun knownParticipantUids(): List<String> =
+        chat.participantUidsCsv.split(",").map { it.trim() }.filter { it.isNotBlank() }
+
+    /**
+     * Participants this chat can really reach. Null means the other person
+     * is not on Rabta (no directory uid) — sending then would earn a fake
+     * SENT tick for a message nobody receives, so callers must stop and
+     * offer SIM call / Direct SMS instead.
+     */
+    suspend fun resolveReachableParticipants(): List<String>? {
+        val known = knownParticipantUids()
+        if (known.any { it != myUid }) return known
+        if (chat.type == ConversationType.GROUP || chat.isAiBot) return null
+        val phone = chat.recipientPhone.takeIf { it.isNotBlank() } ?: return null
+        val remote = chatRemote ?: return null
+        val peerUid = remote.lookupPeerUidByPhone(
+            phone,
+            viewModel.repository.currentUser.value.country.dialCode
+        ) ?: return null
+        return listOfNotNull(myUid, peerUid).distinct()
+    }
+
+    fun hasKnownPeer(): Boolean =
+        chat.isAiBot || knownParticipantUids().any { it != myUid }
+
+    /**
+     * Sends a text-like message only when it can really reach somebody.
+     * Offline messages still queue (clock icon, no tick) and flush later.
+     */
+    fun guardedSend(
+        content: String,
+        type: MessageType,
+        onSent: () -> Unit = {}
+    ) {
+        val replyToMessageId = replyingToMessage?.id
+        val replyToSnippet = replyingToMessage?.let {
+            "${it.senderName}: ${it.content.take(50)}"
+        }
+        if (hasKnownPeer() || !isOnline) {
+            viewModel.sendChatMessage(
+                chatId = chatId,
+                content = content,
+                type = type,
+                replyToMessageId = replyToMessageId,
+                replyToSnippet = replyToSnippet
+            )
+            replyingToMessage = null
+            onSent()
+            return
+        }
+        coroutineScope.launch {
+            val participants = resolveReachableParticipants()
+            if (participants == null) {
+                showNonUserDialog = true
+            } else {
+                viewModel.sendChatMessage(
+                    chatId = chatId,
+                    content = content,
+                    type = type,
+                    replyToMessageId = replyToMessageId,
+                    replyToSnippet = replyToSnippet
+                )
+                replyingToMessage = null
+                onSent()
+            }
+        }
+    }
+
+    fun attemptSendText() {
+        if (isContactBlocked || inputMessage.isBlank()) return
+        val text = inputMessage.trim()
+        guardedSend(text, MessageType.TEXT) { inputMessage = "" }
+    }
+
+    /**
+     * Uploads prepared media as encrypted chunks first; the message is
+     * sent only after the upload succeeds. On failure the prepared file is
+     * kept with a visible error + Retry, never a silent fake send.
+     */
+    fun sendPreparedMedia(pending: PendingMediaSend) {
+        if (mediaBusyLabel != null) {
+            Toast.makeText(context, "Please wait, media is uploading…", Toast.LENGTH_SHORT).show()
+            return
+        }
+        coroutineScope.launch {
+            mediaError = null
+            mediaBusyLabel = "Checking recipient…"
+            val participants = resolveReachableParticipants()
+            if (participants == null) {
+                mediaBusyLabel = null
+                pendingMediaRetry = pending
+                mediaError = "${chat.title} is not on Rabta yet, so this media cannot be delivered. " +
+                    "Invite them by SIM call or Direct SMS."
+                showNonUserDialog = true
+                return@launch
+            }
+            val remote = chatRemote
+            if (remote == null) {
+                mediaBusyLabel = null
+                pendingMediaRetry = pending
+                mediaError = "Media upload is not available right now. Please try again."
+                return@launch
+            }
+            mediaBusyLabel = "Uploading ${pending.prepared.fileName}…"
+            val uploadResult = remote.uploadChatMedia(pending.prepared, participants) { sent, total ->
+                mediaBusyLabel = "Uploading ${pending.prepared.fileName}… $sent/$total"
+            }
+            mediaBusyLabel = null
+            uploadResult.onSuccess { descriptor ->
+                pendingMediaRetry = null
+                mediaError = null
+                mediaCacheVersion++
+                viewModel.sendChatMessage(
+                    chatId = chatId,
+                    content = pending.content,
+                    type = pending.type,
+                    voiceDuration = pending.voiceDurationSeconds,
+                    mediaUrl = descriptor,
+                    replyToMessageId = pending.replyToMessageId,
+                    replyToSnippet = pending.replyToSnippet,
+                    mediaMimeType = pending.prepared.mimeType,
+                    mediaSizeBytes = pending.prepared.sizeBytes
+                )
+                replyingToMessage = null
+            }.onFailure { error ->
+                pendingMediaRetry = pending
+                mediaError = error.localizedMessage
+                    ?: "Media upload failed. Check internet and tap Retry."
+            }
+        }
+    }
+
+    fun prepareAndSendMedia(
+        kindLabel: String,
+        prepare: () -> PreparedRabtaMedia,
+        contentFor: (PreparedRabtaMedia) -> String,
+        type: MessageType
+    ) {
+        val replyId = replyingToMessage?.id
+        val replySnippet = replyingToMessage?.let { "${it.senderName}: ${it.content.take(50)}" }
+        coroutineScope.launch {
+            mediaBusyLabel = "Preparing $kindLabel…"
+            val prepared = try {
+                withContext(Dispatchers.IO) { prepare() }
+            } catch (e: Exception) {
+                mediaBusyLabel = null
+                mediaError = e.localizedMessage ?: "Could not prepare that $kindLabel."
+                Toast.makeText(context, mediaError, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            mediaBusyLabel = null
+            sendPreparedMedia(
+                PendingMediaSend(
+                    prepared = prepared,
+                    content = contentFor(prepared),
+                    type = type,
+                    voiceDurationSeconds = if (type == MessageType.VOICE) {
+                        prepared.durationSeconds
+                    } else 0,
+                    replyToMessageId = replyId,
+                    replyToSnippet = replySnippet
+                )
+            )
+        }
+    }
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }
-            viewModel.sendChatMessage(
-                chatId = chatId,
-                content = "📷 Photo",
-                type = MessageType.IMAGE,
-                mediaUrl = uri.toString(),
-                replyToMessageId = replyingToMessage?.id,
-                replyToSnippet = replyingToMessage?.let { "${it.senderName}: ${it.content.take(50)}" }
+            prepareAndSendMedia(
+                kindLabel = "photo",
+                prepare = { RabtaMediaTransfer.preparePhoto(context.applicationContext, uri) },
+                contentFor = { "📷 Photo" },
+                type = MessageType.IMAGE
             )
-            replyingToMessage = null
         }
     }
 
@@ -179,22 +376,23 @@ fun ChatDetailScreen(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }
-            viewModel.sendChatMessage(
-                chatId = chatId,
-                content = "🎥 Video Attachment",
-                type = MessageType.VIDEO,
-                mediaUrl = uri.toString(),
-                mediaMimeType = "video/*",
-                replyToMessageId = replyingToMessage?.id,
-                replyToSnippet = replyingToMessage?.let { "${it.senderName}: ${it.content.take(50)}" }
+            val (videoName, _) = resolveDocumentMetadata(context, uri)
+            prepareAndSendMedia(
+                kindLabel = "video",
+                prepare = {
+                    RabtaMediaTransfer.preparePickedFile(
+                        context = context.applicationContext,
+                        uri = uri,
+                        kind = "VIDEO",
+                        displayName = videoName,
+                        maxDurationSeconds = RabtaMediaLimits.MAX_CHAT_VIDEO_SECONDS
+                    )
+                },
+                contentFor = { prepared ->
+                    "🎥 Video (${RabtaMediaLimits.formatDuration(prepared.durationSeconds)})"
+                },
+                type = MessageType.VIDEO
             )
-            replyingToMessage = null
         }
     }
 
@@ -202,26 +400,69 @@ fun ChatDetailScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }
-            val (docName, docSize) = resolveDocumentMetadata(context, uri)
-            val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
-            viewModel.sendChatMessage(
-                chatId = chatId,
-                content = "📄 Document: $docName",
-                type = MessageType.DOCUMENT,
-                mediaUrl = uri.toString(),
-                mediaMimeType = mime,
-                mediaSizeBytes = docSize,
-                replyToMessageId = replyingToMessage?.id,
-                replyToSnippet = replyingToMessage?.let { "${it.senderName}: ${it.content.take(50)}" }
+            val (docName, _) = resolveDocumentMetadata(context, uri)
+            prepareAndSendMedia(
+                kindLabel = "document",
+                prepare = {
+                    RabtaMediaTransfer.preparePickedFile(
+                        context = context.applicationContext,
+                        uri = uri,
+                        kind = "DOCUMENT",
+                        displayName = docName
+                    )
+                },
+                contentFor = { prepared -> "📄 Document: ${prepared.fileName}" },
+                type = MessageType.DOCUMENT
             )
-            replyingToMessage = null
         }
+    }
+
+    fun startVoiceRecording() {
+        try {
+            voiceRecorder.start()
+            recordingTimer = 0
+            isRecordingVoice = true
+        } catch (e: Exception) {
+            isRecordingVoice = false
+            Toast.makeText(
+                context,
+                e.localizedMessage ?: "Could not start recording.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    fun cancelVoiceRecording() {
+        voiceRecorder.cancel()
+        isRecordingVoice = false
+        recordingTimer = 0
+    }
+
+    fun sendVoiceRecording() {
+        val recorded = voiceRecorder.stop()
+        isRecordingVoice = false
+        recordingTimer = 0
+        if (recorded == null) {
+            Toast.makeText(
+                context,
+                "Voice note was too short or recording failed. Please try again.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        val (recordedFile, durationSeconds) = recorded
+        prepareAndSendMedia(
+            kindLabel = "voice note",
+            prepare = {
+                RabtaMediaTransfer.prepareVoiceNote(
+                    context.applicationContext, recordedFile, durationSeconds
+                )
+            },
+            contentFor = { prepared ->
+                "🎤 Voice message (${RabtaMediaLimits.formatDuration(prepared.durationSeconds)})"
+            },
+            type = MessageType.VOICE
+        )
     }
 
     // Microphone: ask RECORD_AUDIO at runtime before starting a voice note.
@@ -229,28 +470,25 @@ fun ChatDetailScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            isRecordingVoice = true
+            startVoiceRecording()
         } else {
             Toast.makeText(context, "Microphone permission is needed for voice notes", Toast.LENGTH_LONG).show()
         }
     }
 
-    // Camera: ask CAMERA at runtime, then capture a real photo to cache and send it.
+    // Camera: ask CAMERA at runtime, then capture a real photo and upload it.
     var cameraPhotoUri by remember { mutableStateOf<Uri?>(null) }
     val cameraCaptureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
     ) { success ->
         val uri = cameraPhotoUri
         if (success && uri != null) {
-            viewModel.sendChatMessage(
-                chatId = chatId,
-                content = "📷 Photo",
-                type = MessageType.IMAGE,
-                mediaUrl = uri.toString(),
-                replyToMessageId = replyingToMessage?.id,
-                replyToSnippet = replyingToMessage?.let { "${it.senderName}: ${it.content.take(50)}" }
+            prepareAndSendMedia(
+                kindLabel = "photo",
+                prepare = { RabtaMediaTransfer.preparePhoto(context.applicationContext, uri) },
+                contentFor = { "📷 Photo" },
+                type = MessageType.IMAGE
             )
-            replyingToMessage = null
         }
         cameraPhotoUri = null
     }
@@ -271,6 +509,186 @@ fun ChatDetailScreen(
         }
     }
 
+    fun shareCurrentLocation() {
+        coroutineScope.launch {
+            mediaBusyLabel = "Finding your location…"
+            val location = withContext(Dispatchers.IO) {
+                fetchCurrentLocation(context.applicationContext)
+            }
+            mediaBusyLabel = null
+            if (location == null) {
+                Toast.makeText(
+                    context,
+                    "Could not get your location. Turn on GPS/location and try again.",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@launch
+            }
+            val lat = String.format(java.util.Locale.US, "%.5f", location.latitude)
+            val lon = String.format(java.util.Locale.US, "%.5f", location.longitude)
+            val accuracy = if (location.hasAccuracy()) {
+                " (±${location.accuracy.toInt()} m)"
+            } else ""
+            guardedSend(
+                content = "📍 Location: $lat, $lon$accuracy\nhttps://maps.google.com/?q=$lat,$lon",
+                type = MessageType.LOCATION
+            )
+        }
+    }
+
+    val locationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            shareCurrentLocation()
+        } else {
+            Toast.makeText(
+                context,
+                "Location permission is needed to share your real location",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    fun playVoiceFile(messageId: String, file: File) {
+        val started = VoiceNotePlayer.play(messageId, file) { finishedId ->
+            if (playingVoiceId == finishedId) {
+                playingVoiceId = null
+                voicePaused = false
+                voicePositionMs = 0
+            }
+        }
+        if (started) {
+            playingVoiceId = messageId
+            voicePaused = false
+            voicePositionMs = 0
+            voiceDurationMs = VoiceNotePlayer.durationMs()
+        } else {
+            playingVoiceId = null
+            Toast.makeText(context, "This voice note could not be played.", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun toggleVoicePlayback(message: ChatMessage) {
+        if (playingVoiceId == message.id) {
+            if (VoiceNotePlayer.isPlaying) {
+                VoiceNotePlayer.pause()
+                voicePaused = true
+            } else if (VoiceNotePlayer.resume()) {
+                voicePaused = false
+            } else {
+                playingVoiceId = null
+                voicePaused = false
+            }
+            return
+        }
+        val descriptor = RabtaMediaDescriptor.parse(message.mediaUrl)
+        if (descriptor == null) {
+            Toast.makeText(
+                context,
+                "Audio is not available for this old voice note.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        val cached = RabtaMediaTransfer.cachedFile(context.applicationContext, descriptor)
+        if (cached != null) {
+            playVoiceFile(message.id, cached)
+            return
+        }
+        val remote = chatRemote
+        if (remote == null) {
+            Toast.makeText(context, "Voice note download is not available.", Toast.LENGTH_LONG).show()
+            return
+        }
+        downloadingMediaIds = downloadingMediaIds + message.id
+        coroutineScope.launch {
+            val result = remote.downloadChatMedia(
+                context.applicationContext, message.mediaUrl.orEmpty()
+            )
+            downloadingMediaIds = downloadingMediaIds - message.id
+            result.onSuccess { file ->
+                mediaCacheVersion++
+                playVoiceFile(message.id, file)
+            }.onFailure { error ->
+                Toast.makeText(
+                    context,
+                    error.localizedMessage ?: "Voice note download failed.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    fun openMediaMessage(message: ChatMessage) {
+        if (message.type == MessageType.LOCATION) {
+            val coords = Regex("(-?\\d+\\.\\d+),\\s*(-?\\d+\\.\\d+)")
+                .find(message.content)
+            if (coords != null) {
+                val lat = coords.groupValues[1]
+                val lon = coords.groupValues[2]
+                runCatching {
+                    context.startActivity(
+                        Intent(
+                            Intent.ACTION_VIEW,
+                            Uri.parse("geo:$lat,$lon?q=$lat,$lon")
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }.onFailure {
+                    Toast.makeText(context, "No maps app found on this phone.", Toast.LENGTH_LONG).show()
+                }
+            }
+            return
+        }
+        val descriptor = RabtaMediaDescriptor.parse(message.mediaUrl)
+        if (descriptor == null) {
+            Toast.makeText(
+                context,
+                "This media was sent by an old app version and cannot be opened here.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        val cached = RabtaMediaTransfer.cachedFile(context.applicationContext, descriptor)
+        if (cached != null) {
+            if (message.type == MessageType.IMAGE) {
+                fullscreenImageUrl = Uri.fromFile(cached).toString()
+            } else if (!RabtaMediaTransfer.openMediaFile(context, cached, descriptor.mimeType)) {
+                Toast.makeText(context, "No app on this phone can open this file.", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+        val remote = chatRemote
+        if (remote == null) {
+            Toast.makeText(context, "Media download is not available.", Toast.LENGTH_LONG).show()
+            return
+        }
+        downloadingMediaIds = downloadingMediaIds + message.id
+        coroutineScope.launch {
+            val result = remote.downloadChatMedia(
+                context.applicationContext, message.mediaUrl.orEmpty()
+            ) { got, total ->
+                mediaBusyLabel = "Downloading ${descriptor.fileName}… $got/$total"
+            }
+            mediaBusyLabel = null
+            downloadingMediaIds = downloadingMediaIds - message.id
+            result.onSuccess { file ->
+                mediaCacheVersion++
+                if (message.type == MessageType.IMAGE) {
+                    fullscreenImageUrl = Uri.fromFile(file).toString()
+                } else if (!RabtaMediaTransfer.openMediaFile(context, file, descriptor.mimeType)) {
+                    Toast.makeText(context, "No app on this phone can open this file.", Toast.LENGTH_LONG).show()
+                }
+            }.onFailure { error ->
+                Toast.makeText(
+                    context,
+                    error.localizedMessage ?: "Media download failed.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
     LaunchedEffect(messageList.size) {
         if (messageList.isNotEmpty() && !showInChatSearch) {
             listState.animateScrollToItem(messageList.size - 1)
@@ -279,19 +697,24 @@ fun ChatDetailScreen(
 
     LaunchedEffect(isRecordingVoice) {
         if (isRecordingVoice) {
-            recordingTimer = 0
             while (isRecordingVoice) {
-                delay(1000)
-                recordingTimer++
+                delay(250)
+                recordingTimer = voiceRecorder.elapsedSeconds()
+                if (recordingTimer >= RabtaMediaLimits.MAX_VOICE_SECONDS) {
+                    sendVoiceRecording()
+                    break
+                }
             }
         }
     }
 
-    LaunchedEffect(playingVoiceId) {
-        val currentId = playingVoiceId ?: return@LaunchedEffect
-        val dur = messageList.find { it.id == currentId }?.voiceDurationSeconds?.coerceIn(3, 15) ?: 5
-        delay(dur * 1000L)
-        if (playingVoiceId == currentId) playingVoiceId = null
+    LaunchedEffect(playingVoiceId, voicePaused) {
+        while (playingVoiceId != null && !voicePaused) {
+            voicePositionMs = VoiceNotePlayer.positionMs()
+            val duration = VoiceNotePlayer.durationMs()
+            if (duration > 0) voiceDurationMs = duration
+            delay(250)
+        }
     }
 
     Scaffold(
@@ -802,7 +1225,7 @@ fun ChatDetailScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = "Send an encrypted message to start chatting with ${chat.title}.",
+                                text = "Send a message to start chatting with ${chat.title}.",
                                 fontSize = 13.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -813,25 +1236,77 @@ fun ChatDetailScreen(
                 items(messageList, key = { it.id }) { msg ->
                     val isMatched = inChatQuery.isNotBlank() && inChatMatches.any { it.id == msg.id }
                     val isSelected = selectedMessageForActions?.id == msg.id
+                    // Real poll votes sync from Firestore (one vote per user);
+                    // editing the poll text only ever worked for its creator.
+                    val pollVotes by remember(msg.id, msg.type) {
+                        if (msg.type == MessageType.POLL && chatRemote != null) {
+                            chatRemote.observePollVotes(chatId, msg.id)
+                        } else {
+                            flowOf(emptyMap())
+                        }
+                    }.collectAsState(initial = emptyMap())
                     MessageBubble(
                         message = msg,
                         translatedText = uiState.translatedMessages[msg.id],
                         showSenderName = chat.type == ConversationType.GROUP && !msg.isFromMe,
                         highlightQuery = inChatQuery,
                         isHighlightedMatch = isMatched || isSelected,
-                        isPlayingAudio = playingVoiceId == msg.id,
+                        isPlayingAudio = playingVoiceId == msg.id && !voicePaused,
+                        isVoicePaused = playingVoiceId == msg.id && voicePaused,
+                        voicePositionMs = if (playingVoiceId == msg.id) voicePositionMs else 0,
+                        voiceDurationMs = if (playingVoiceId == msg.id) voiceDurationMs else 0,
+                        isDownloadingMedia = msg.id in downloadingMediaIds,
+                        mediaCacheVersion = mediaCacheVersion,
+                        pollVotes = pollVotes,
+                        myUid = myUid,
                         messageFontSizeSp = messageFontSizeSp,
                         onBubbleTap = {
                             selectedMessageForActions = if (isSelected) null else msg
                         },
-                        onImageTap = { url -> fullscreenImageUrl = url },
-                        onToggleVoicePlay = {
-                            playingVoiceId = if (playingVoiceId == msg.id) null else msg.id
-                        },
+                        onImageTap = { openMediaMessage(msg) },
+                        onOpenMedia = { openMediaMessage(msg) },
+                        onToggleVoicePlay = { toggleVoicePlayback(msg) },
                         onVotePoll = { optIndex ->
-                            viewModel.votePollOption(chatId, msg.id, optIndex)
+                            val remote = chatRemote
+                            if (remote == null) {
+                                Toast.makeText(
+                                    context,
+                                    "Voting is not available right now.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            } else {
+                                coroutineScope.launch {
+                                    remote.voteOnPoll(chatId, msg.id, optIndex)
+                                        .onFailure { error ->
+                                            Toast.makeText(
+                                                context,
+                                                error.localizedMessage
+                                                    ?: "Vote could not be sent.",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                }
+                            }
                         },
-                        onTranscribe = { viewModel.repository.transcribeMessage(chatId, msg.id) }
+                        onRetrySend = {
+                            coroutineScope.launch {
+                                mediaBusyLabel = "Trying to send again…"
+                                val sentCount = runCatching {
+                                    viewModel.repository.flushPendingOfflineMessages()
+                                }.getOrDefault(0)
+                                mediaBusyLabel = null
+                                Toast.makeText(
+                                    context,
+                                    if (sentCount > 0) {
+                                        "Message sent."
+                                    } else {
+                                        "Still not sent. Check internet, and that " +
+                                            "${chat.title} is on Rabta, then tap Retry again."
+                                    },
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
                     )
                 }
             }
@@ -877,7 +1352,7 @@ fun ChatDetailScreen(
                             }
                             TextButton(
                                 onClick = {
-                                    targetMsg?.let { m -> viewModel.translateMessageInChat(chatId, m, language) }
+                                    translateConfirmMessage = targetMsg
                                     selectedMessageForActions = null
                                 },
                                 modifier = Modifier.testTag("btn_translate_single_message")
@@ -1054,14 +1529,19 @@ fun ChatDetailScreen(
                             }
                             AttachmentIcon(Icons.Default.LocationOn, "Location", Color(0xFF16A34A)) {
                                 showAttachmentMenu = false
-                                viewModel.sendChatMessage(
-                                    chatId = chatId,
-                                    content = "📍 Shared Pin: Islamabad (33.72° N, 73.05° E)",
-                                    type = MessageType.LOCATION,
-                                    replyToMessageId = replyingToMessage?.id,
-                                    replyToSnippet = replyingToMessage?.let { "${it.senderName}: ${it.content.take(50)}" }
-                                )
-                                replyingToMessage = null
+                                if (ContextCompat.checkSelfPermission(
+                                        context, Manifest.permission.ACCESS_FINE_LOCATION
+                                    ) == PackageManager.PERMISSION_GRANTED ||
+                                    ContextCompat.checkSelfPermission(
+                                        context, Manifest.permission.ACCESS_COARSE_LOCATION
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    shareCurrentLocation()
+                                } else {
+                                    locationPermLauncher.launch(
+                                        Manifest.permission.ACCESS_FINE_LOCATION
+                                    )
+                                }
                             }
                             AttachmentIcon(Icons.Default.AutoAwesome, "AI Sticker", RabtaGoldDark) {
                                 showAttachmentMenu = false
@@ -1082,6 +1562,53 @@ fun ChatDetailScreen(
                                 if (pdf != null) PdfExportUtil.openOrSharePdf(context, pdf)
                             }
                         }
+                        Text(
+                            text = "Limits: video up to ${RabtaMediaLimits.formatBytes(RabtaMediaLimits.MAX_VIDEO_BYTES)}, " +
+                                "document up to ${RabtaMediaLimits.formatBytes(RabtaMediaLimits.MAX_DOCUMENT_BYTES)}, " +
+                                "voice note up to 5 minutes. Photos are shrunk before sending.",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 12.dp)
+                        )
+                    }
+                }
+            }
+
+            // Media upload/download progress + honest error with Retry.
+            mediaBusyLabel?.let { label ->
+                Surface(color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(label, fontSize = 12.sp)
+                    }
+                }
+            }
+            mediaError?.let { errorText ->
+                Surface(color = RabtaCallRed.copy(alpha = 0.10f), modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = errorText,
+                            fontSize = 12.sp,
+                            color = RabtaCallRed,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (pendingMediaRetry != null) {
+                            TextButton(
+                                onClick = { pendingMediaRetry?.let { sendPreparedMedia(it) } },
+                                modifier = Modifier.testTag("btn_retry_media_send")
+                            ) { Text("Retry", fontWeight = FontWeight.Bold) }
+                        }
+                        TextButton(onClick = {
+                            mediaError = null
+                            pendingMediaRetry = null
+                        }) { Text("Dismiss") }
                     }
                 }
             }
@@ -1100,7 +1627,7 @@ fun ChatDetailScreen(
                 ) {
                     if (isRecordingVoice) {
                         IconButton(
-                            onClick = { isRecordingVoice = false },
+                            onClick = { cancelVoiceRecording() },
                             modifier = Modifier.testTag("btn_cancel_voice_note")
                         ) {
                             Icon(Icons.Outlined.DeleteOutline, contentDescription = "Cancel Voice", tint = RabtaCallRed)
@@ -1115,26 +1642,14 @@ fun ChatDetailScreen(
                             Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(RabtaCallRed))
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Recording: 00:${if (recordingTimer < 10) "0$recordingTimer" else recordingTimer}",
+                                text = "Recording: ${RabtaMediaLimits.formatDuration(recordingTimer)} / 5:00",
                                 fontSize = 14.sp,
                                 color = RabtaCallRed
                             )
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         IconButton(
-                            onClick = {
-                                val duration = if (recordingTimer > 0) recordingTimer else 5
-                                isRecordingVoice = false
-                                viewModel.sendChatMessage(
-                                    chatId = chatId,
-                                    content = "🎤 Voice message (0:${if (duration < 10) "0$duration" else duration})",
-                                    type = MessageType.VOICE,
-                                    voiceDuration = duration,
-                                    replyToMessageId = replyingToMessage?.id,
-                                    replyToSnippet = replyingToMessage?.let { "${it.senderName}: ${it.content.take(50)}" }
-                                )
-                                replyingToMessage = null
-                            },
+                            onClick = { sendVoiceRecording() },
                             modifier = Modifier.size(48.dp).clip(CircleShape).background(RabtaGreenPrimary).testTag("btn_send_voice_note")
                         ) {
                             Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send Voice", tint = Color.White)
@@ -1181,20 +1696,7 @@ fun ChatDetailScreen(
                                 KeyboardOptions.Default
                             },
                             keyboardActions = if (prefs.enterIsSend) {
-                                KeyboardActions(onSend = {
-                                    if (!isContactBlocked && inputMessage.isNotBlank()) {
-                                        val text = inputMessage.trim()
-                                        inputMessage = ""
-                                        viewModel.sendChatMessage(
-                                            chatId = chatId,
-                                            content = text,
-                                            type = MessageType.TEXT,
-                                            replyToMessageId = replyingToMessage?.id,
-                                            replyToSnippet = replyingToMessage?.let { "${it.senderName}: ${it.content.take(50)}" }
-                                        )
-                                        replyingToMessage = null
-                                    }
-                                })
+                                KeyboardActions(onSend = { attemptSendText() })
                             } else {
                                 KeyboardActions.Default
                             },
@@ -1206,18 +1708,7 @@ fun ChatDetailScreen(
                         if (inputMessage.isNotBlank()) {
                             IconButton(
                                 enabled = !isContactBlocked,
-                                onClick = {
-                                    val text = inputMessage.trim()
-                                    inputMessage = ""
-                                    viewModel.sendChatMessage(
-                                        chatId = chatId,
-                                        content = text,
-                                        type = MessageType.TEXT,
-                                        replyToMessageId = replyingToMessage?.id,
-                                        replyToSnippet = replyingToMessage?.let { "${it.senderName}: ${it.content.take(50)}" }
-                                    )
-                                    replyingToMessage = null
-                                },
+                                onClick = { attemptSendText() },
                                 modifier = Modifier.size(48.dp).clip(CircleShape).background(RabtaGreenPrimary).testTag("btn_send_message")
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = Color.White)
@@ -1227,7 +1718,7 @@ fun ChatDetailScreen(
                                 enabled = !isContactBlocked,
                                 onClick = {
                                     if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                                        isRecordingVoice = true
+                                        startVoiceRecording()
                                     } else {
                                         recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                     }
@@ -1285,7 +1776,7 @@ fun ChatDetailScreen(
                     if (chat.recipientPhone.isNotBlank()) {
                         Text(chat.recipientPhone, fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     } else if (chat.type == ConversationType.GROUP) {
-                        Text("${chat.groupMembersCount} Encrypted Group Participants", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("${chat.groupMembersCount} Group Participants", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -1471,6 +1962,12 @@ fun ChatDetailScreen(
                         Text("Close")
                     }
                 }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = RabtaAiService.TRANSLATE_PRIVACY_NOTE,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 Spacer(modifier = Modifier.height(12.dp))
                 OutlinedTextField(
                     value = langSearch,
@@ -1522,7 +2019,7 @@ fun ChatDetailScreen(
     fullscreenImageUrl?.let { url ->
         AlertDialog(
             onDismissRequest = { fullscreenImageUrl = null },
-            title = { Text("Encrypted Photo", fontWeight = FontWeight.Bold) },
+            title = { Text("Photo", fontWeight = FontWeight.Bold) },
             text = {
                 AsyncImage(
                     model = url,
@@ -1554,15 +2051,11 @@ fun ChatDetailScreen(
                                 shape = RoundedCornerShape(10.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                                 modifier = Modifier.fillMaxWidth().clickable {
-                                    viewModel.sendChatMessage(
-                                        chatId = chatId,
-                                        content = "👤 Contact Card\n${ct.name}\n${ct.phoneNumber}",
-                                        type = MessageType.CONTACT,
-                                        replyToMessageId = replyingToMessage?.id,
-                                        replyToSnippet = replyingToMessage?.let { "${it.senderName}: ${it.content.take(50)}" }
-                                    )
-                                    replyingToMessage = null
                                     showContactShareDialog = false
+                                    guardedSend(
+                                        content = "👤 Contact Card\n${ct.name}\n${ct.phoneNumber}",
+                                        type = MessageType.CONTACT
+                                    )
                                 }
                             ) {
                                 Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1591,7 +2084,7 @@ fun ChatDetailScreen(
         var opt3 by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showPollCreatorDialog = false },
-            title = { Text("Create WhatsApp-Style Poll", fontWeight = FontWeight.Bold) },
+            title = { Text("Create Poll", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -1628,8 +2121,13 @@ fun ChatDetailScreen(
                 Button(
                     enabled = pollQuestion.isNotBlank() && opt1.isNotBlank() && opt2.isNotBlank(),
                     onClick = {
-                        viewModel.sendPollMessage(chatId, pollQuestion, listOf(opt1, opt2, opt3))
                         showPollCreatorDialog = false
+                        guardedSend(
+                            content = RabtaPollCodec.createNew(
+                                pollQuestion, listOf(opt1, opt2, opt3)
+                            ),
+                            type = MessageType.POLL
+                        )
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = RabtaGreenPrimary),
                     modifier = Modifier.testTag("btn_send_poll")
@@ -1656,9 +2154,82 @@ fun ChatDetailScreen(
                             shape = RoundedCornerShape(10.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                             modifier = Modifier.fillMaxWidth().clickable {
-                                viewModel.forwardChatMessage(targetConv.id, srcMsg)
-                                Toast.makeText(context, "Forwarded to ${targetConv.title}", Toast.LENGTH_SHORT).show()
                                 forwardingMessage = null
+                                val targetParticipants = targetConv.participantUidsCsv
+                                    .split(",").map { it.trim() }.filter { it.isNotBlank() }
+                                val targetHasPeer = targetConv.isAiBot ||
+                                    targetParticipants.any { it != myUid }
+                                val descriptor = RabtaMediaDescriptor.parse(srcMsg.mediaUrl)
+                                when {
+                                    !targetHasPeer -> Toast.makeText(
+                                        context,
+                                        "${targetConv.title} is not on Rabta yet, so this cannot be forwarded there.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                    descriptor == null -> {
+                                        viewModel.forwardChatMessage(targetConv.id, srcMsg)
+                                        Toast.makeText(context, "Forwarded to ${targetConv.title}", Toast.LENGTH_SHORT).show()
+                                    }
+                                    else -> coroutineScope.launch {
+                                        val remote = chatRemote
+                                        if (remote == null) {
+                                            Toast.makeText(context, "Forwarding media is not available.", Toast.LENGTH_LONG).show()
+                                            return@launch
+                                        }
+                                        mediaBusyLabel = "Forwarding media…"
+                                        val localFile = RabtaMediaTransfer.cachedFile(
+                                            context.applicationContext, descriptor
+                                        ) ?: remote.downloadChatMedia(
+                                            context.applicationContext, srcMsg.mediaUrl.orEmpty()
+                                        ).getOrNull()
+                                        if (localFile == null) {
+                                            mediaBusyLabel = null
+                                            Toast.makeText(
+                                                context,
+                                                "Media could not be downloaded, so it was not forwarded.",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                            return@launch
+                                        }
+                                        val copyId = RabtaMediaTransfer.newMediaId()
+                                        val copyFile = File(
+                                            RabtaMediaTransfer.mediaDir(context.applicationContext),
+                                            "$copyId.${RabtaMediaTransfer.extensionFor(descriptor.mimeType, descriptor.fileName)}"
+                                        )
+                                        withContext(Dispatchers.IO) {
+                                            localFile.copyTo(copyFile, overwrite = true)
+                                        }
+                                        val preparedCopy = PreparedRabtaMedia(
+                                            mediaId = copyId,
+                                            kind = descriptor.kind,
+                                            mimeType = descriptor.mimeType,
+                                            fileName = descriptor.fileName,
+                                            file = copyFile,
+                                            durationSeconds = descriptor.durationSeconds
+                                        )
+                                        remote.uploadChatMedia(preparedCopy, targetParticipants)
+                                            .onSuccess { newDescriptor ->
+                                                viewModel.sendChatMessage(
+                                                    chatId = targetConv.id,
+                                                    content = srcMsg.content,
+                                                    type = srcMsg.type,
+                                                    voiceDuration = srcMsg.voiceDurationSeconds,
+                                                    mediaUrl = newDescriptor,
+                                                    mediaMimeType = descriptor.mimeType,
+                                                    mediaSizeBytes = descriptor.sizeBytes
+                                                )
+                                                Toast.makeText(context, "Forwarded to ${targetConv.title}", Toast.LENGTH_SHORT).show()
+                                            }
+                                            .onFailure { error ->
+                                                Toast.makeText(
+                                                    context,
+                                                    error.localizedMessage ?: "Forwarding failed.",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                            }
+                                        mediaBusyLabel = null
+                                    }
+                                }
                             }
                         ) {
                             Row(
@@ -1675,6 +2246,52 @@ fun ChatDetailScreen(
             },
             confirmButton = {
                 TextButton(onClick = { forwardingMessage = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showNonUserDialog) {
+        AlertDialog(
+            onDismissRequest = { showNonUserDialog = false },
+            title = { Text("Not on Rabta yet", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "${chat.title} is not on Rabta yet, so Rabta messages and media " +
+                        "cannot reach them. Nothing was sent. Invite them with a SIM " +
+                        "call or Direct SMS instead."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showNonUserDialog = false
+                    viewModel.promptSimSms(chat.title, targetPhone)
+                }) { Text("Direct SMS") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        showNonUserDialog = false
+                        viewModel.promptSimCall(chat.title, targetPhone)
+                    }) { Text("SIM Call") }
+                    TextButton(onClick = { showNonUserDialog = false }) { Text("Close") }
+                }
+            }
+        )
+    }
+
+    translateConfirmMessage?.let { targetMsg ->
+        AlertDialog(
+            onDismissRequest = { translateConfirmMessage = null },
+            title = { Text("Translate message?", fontWeight = FontWeight.Bold) },
+            text = { Text(RabtaAiService.TRANSLATE_PRIVACY_NOTE) },
+            confirmButton = {
+                TextButton(onClick = {
+                    translateConfirmMessage = null
+                    viewModel.translateMessageInChat(chatId, targetMsg, language)
+                }) { Text("Translate") }
+            },
+            dismissButton = {
+                TextButton(onClick = { translateConfirmMessage = null }) { Text("Cancel") }
             }
         )
     }
@@ -1719,13 +2336,30 @@ fun MessageBubble(
     highlightQuery: String = "",
     isHighlightedMatch: Boolean = false,
     isPlayingAudio: Boolean = false,
+    isVoicePaused: Boolean = false,
+    voicePositionMs: Int = 0,
+    voiceDurationMs: Int = 0,
+    isDownloadingMedia: Boolean = false,
+    mediaCacheVersion: Int = 0,
+    pollVotes: Map<String, Int> = emptyMap(),
+    myUid: String? = null,
     messageFontSizeSp: Float = 15f,
     onBubbleTap: () -> Unit,
-    onImageTap: (String) -> Unit = {},
+    onImageTap: () -> Unit = {},
+    onOpenMedia: () -> Unit = {},
     onToggleVoicePlay: () -> Unit = {},
     onVotePoll: (Int) -> Unit = {},
-    onTranscribe: () -> Unit
+    onRetrySend: () -> Unit = {}
 ) {
+    val bubbleContext = LocalContext.current
+    val mediaDescriptor = remember(message.mediaUrl) {
+        RabtaMediaDescriptor.parse(message.mediaUrl)
+    }
+    val cachedMediaFile = remember(message.mediaUrl, mediaCacheVersion) {
+        mediaDescriptor?.let {
+            RabtaMediaTransfer.cachedFile(bubbleContext.applicationContext, it)
+        }
+    }
     val isOut = message.isFromMe
     val isDark = MaterialTheme.colorScheme.background == RabtaDarkBackground
     val bubbleColor = if (isOut) {
@@ -1776,17 +2410,61 @@ fun MessageBubble(
                     }
                 }
 
-                if (!message.mediaUrl.isNullOrBlank() && message.type == MessageType.IMAGE) {
-                    AsyncImage(
-                        model = message.mediaUrl,
-                        contentDescription = "Shared photo",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(170.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { onImageTap(message.mediaUrl) }
-                    )
+                if (message.type == MessageType.IMAGE && !message.mediaUrl.isNullOrBlank()) {
+                    if (cachedMediaFile != null) {
+                        AsyncImage(
+                            model = cachedMediaFile,
+                            contentDescription = "Shared photo",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(170.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onImageTap() }
+                        )
+                    } else if (mediaDescriptor != null) {
+                        // Photo lives as encrypted chunks on the server until
+                        // downloaded; tapping really downloads and opens it.
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(120.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .clickable { onOpenMedia() }
+                                .testTag("btn_download_photo_${message.id}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                if (isDownloadingMedia) {
+                                    CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text("Downloading photo…", fontSize = 12.sp)
+                                } else {
+                                    Icon(
+                                        Icons.Default.Download,
+                                        contentDescription = "Download photo",
+                                        tint = RabtaGreenPrimary,
+                                        modifier = Modifier.size(32.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        "Tap to download photo" +
+                                            if ((mediaDescriptor?.sizeBytes ?: 0L) > 0L) {
+                                                " (${RabtaMediaLimits.formatBytes(mediaDescriptor?.sizeBytes ?: 0L)})"
+                                            } else "",
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "Photo sent by an old app version cannot be opened here.",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Spacer(modifier = Modifier.height(6.dp))
                 }
 
@@ -1799,38 +2477,58 @@ fun MessageBubble(
                         IconButton(
                             onClick = onToggleVoicePlay,
                             modifier = Modifier.size(36.dp).clip(CircleShape).background(RabtaGreenPrimary)
+                                .testTag("btn_voice_play_${message.id}")
                         ) {
-                            Icon(
-                                if (isPlayingAudio) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                contentDescription = if (isPlayingAudio) "Pause voice" else "Play voice",
-                                tint = Color.White,
-                                modifier = Modifier.size(20.dp)
-                            )
+                            if (isDownloadingMedia) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = Color.White,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(
+                                    if (isPlayingAudio) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = if (isPlayingAudio) "Pause voice" else "Play voice",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Column(modifier = Modifier.weight(1f, fill = false)) {
+                            val totalSeconds = when {
+                                voiceDurationMs > 0 -> voiceDurationMs / 1000
+                                message.voiceDurationSeconds > 0 -> message.voiceDurationSeconds
+                                else -> mediaDescriptor?.durationSeconds ?: 0
+                            }
                             Text(
-                                text = if (isPlayingAudio) "Playing Voice Note..." else message.content,
+                                text = when {
+                                    isDownloadingMedia -> "Downloading voice note…"
+                                    isPlayingAudio || isVoicePaused ->
+                                        "${RabtaMediaLimits.formatDuration(voicePositionMs / 1000)} / " +
+                                            RabtaMediaLimits.formatDuration(totalSeconds)
+                                    totalSeconds > 0 ->
+                                        "Voice message (${RabtaMediaLimits.formatDuration(totalSeconds)})"
+                                    else -> message.content
+                                },
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium
                             )
-                            if (isPlayingAudio) {
+                            if (isPlayingAudio || isVoicePaused) {
+                                val fraction = if (voiceDurationMs > 0) {
+                                    (voicePositionMs.toFloat() / voiceDurationMs.toFloat())
+                                        .coerceIn(0f, 1f)
+                                } else 0f
                                 LinearProgressIndicator(
+                                    progress = { fraction },
                                     modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                                     color = RabtaGreenPrimary
                                 )
                             }
                         }
                     }
-                    if (message.transcription != null) {
-                        Text("\"${message.transcription}\"", fontSize = 12.sp, color = RabtaGreenPrimary, modifier = Modifier.padding(top = 4.dp))
-                    } else if (message.isTranscribing) {
-                        Text("Transcribing...", fontSize = 11.sp, color = RabtaGreenPrimary)
-                    } else {
-                        TextButton(onClick = onTranscribe, contentPadding = PaddingValues(0.dp)) {
-                            Text("Transcribe Voice Note", fontSize = 11.sp, color = RabtaGreenPrimary)
-                        }
-                    }
+                    // No transcription button: real transcription does not
+                    // exist yet, and the old one invented what was said.
                 } else if (parsedPoll != null) {
                     Text(
                         text = parsedPoll.question,
@@ -1839,18 +2537,26 @@ fun MessageBubble(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Spacer(modifier = Modifier.height(6.dp))
-                    val total = maxOf(1, parsedPoll.totalVotes)
+                    val syncedTotal = pollVotes.size
+                    val displayTotal = if (syncedTotal > 0) syncedTotal else parsedPoll.totalVotes
+                    val total = maxOf(1, displayTotal)
                     parsedPoll.options.forEach { opt ->
-                        val fraction = if (parsedPoll.totalVotes == 0) 0f else opt.votes.toFloat() / total.toFloat()
+                        val displayVotes = if (syncedTotal > 0) {
+                            pollVotes.values.count { it == opt.index }
+                        } else opt.votes
+                        val displaySelected = if (syncedTotal > 0) {
+                            myUid != null && pollVotes[myUid] == opt.index
+                        } else opt.selectedByMe
+                        val fraction = if (displayTotal == 0) 0f else displayVotes.toFloat() / total.toFloat()
                         Surface(
                             shape = RoundedCornerShape(10.dp),
-                            color = if (opt.selectedByMe) RabtaGreenPrimary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            color = if (displaySelected) RabtaGreenPrimary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(vertical = 3.dp)
                                 .border(
-                                    width = if (opt.selectedByMe) 1.dp else 0.dp,
-                                    color = if (opt.selectedByMe) RabtaGreenPrimary else Color.Transparent,
+                                    width = if (displaySelected) 1.dp else 0.dp,
+                                    color = if (displaySelected) RabtaGreenPrimary else Color.Transparent,
                                     shape = RoundedCornerShape(10.dp)
                                 )
                                 .clickable { onVotePoll(opt.index) }
@@ -1863,13 +2569,13 @@ fun MessageBubble(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = if (opt.selectedByMe) "✓ ${opt.label}" else opt.label,
+                                        text = if (displaySelected) "✓ ${opt.label}" else opt.label,
                                         fontSize = (messageFontSizeSp - 1f).sp,
-                                        fontWeight = if (opt.selectedByMe) FontWeight.Bold else FontWeight.Medium,
+                                        fontWeight = if (displaySelected) FontWeight.Bold else FontWeight.Medium,
                                         modifier = Modifier.weight(1f)
                                     )
                                     Text(
-                                        text = "${opt.votes}",
+                                        text = "$displayVotes",
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = RabtaGreenPrimary
@@ -1886,7 +2592,7 @@ fun MessageBubble(
                         }
                     }
                     Text(
-                        text = "${parsedPoll.totalVotes} vote(s) • Tap an option to vote",
+                        text = "$displayTotal vote(s) • Tap an option to vote",
                         fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 2.dp)
@@ -1904,10 +2610,13 @@ fun MessageBubble(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else {
-                    if (message.type == MessageType.DOCUMENT || message.type == MessageType.VIDEO || message.type == MessageType.CONTACT) {
+                    if (message.type == MessageType.DOCUMENT || message.type == MessageType.VIDEO ||
+                        message.type == MessageType.CONTACT || message.type == MessageType.LOCATION
+                    ) {
                         val badgeIcon = when (message.type) {
                             MessageType.DOCUMENT -> Icons.Default.Description
                             MessageType.VIDEO -> Icons.Default.Videocam
+                            MessageType.LOCATION -> Icons.Default.LocationOn
                             else -> Icons.Default.Contacts
                         }
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 3.dp)) {
@@ -1921,7 +2630,16 @@ fun MessageBubble(
                             )
                             if (message.mediaSizeBytes > 0L) {
                                 Text(
-                                    text = " • ${maxOf(1L, message.mediaSizeBytes / 1024L)} KB",
+                                    text = " • ${RabtaMediaLimits.formatBytes(message.mediaSizeBytes)}",
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (message.type == MessageType.VIDEO && mediaDescriptor != null &&
+                                mediaDescriptor.durationSeconds > 0
+                            ) {
+                                Text(
+                                    text = " • ${RabtaMediaLimits.formatDuration(mediaDescriptor.durationSeconds)}",
                                     fontSize = 10.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -1933,6 +2651,77 @@ fun MessageBubble(
                         fontSize = messageFontSizeSp.sp,
                         color = MaterialTheme.colorScheme.onSurface
                     )
+                    if (message.type == MessageType.VIDEO || message.type == MessageType.DOCUMENT ||
+                        message.type == MessageType.LOCATION
+                    ) {
+                        TextButton(
+                            onClick = onOpenMedia,
+                            contentPadding = PaddingValues(0.dp),
+                            modifier = Modifier.testTag("btn_open_media_${message.id}")
+                        ) {
+                            if (isDownloadingMedia) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp), strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Downloading…", fontSize = 12.sp, color = RabtaGreenPrimary)
+                            } else {
+                                Icon(
+                                    if (message.type == MessageType.LOCATION) {
+                                        Icons.Default.LocationOn
+                                    } else if (cachedMediaFile != null) {
+                                        Icons.Default.PlayArrow
+                                    } else {
+                                        Icons.Default.Download
+                                    },
+                                    contentDescription = null,
+                                    tint = RabtaGreenPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = when (message.type) {
+                                        MessageType.LOCATION -> "Open in Maps"
+                                        MessageType.VIDEO ->
+                                            if (cachedMediaFile != null) "Play video" else "Download & play video"
+                                        else ->
+                                            if (cachedMediaFile != null) "Open document" else "Download & open document"
+                                    },
+                                    fontSize = 12.sp,
+                                    color = RabtaGreenPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // A message stuck on the clock is not sent: say so and offer
+                // Retry instead of leaving it silent forever.
+                if (isOut && message.status == MessageStatus.SENDING &&
+                    System.currentTimeMillis() - message.timestampEpoch > 45_000L
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Default.ErrorOutline,
+                            contentDescription = null,
+                            tint = RabtaCallRed,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Not sent yet",
+                            fontSize = 11.sp,
+                            color = RabtaCallRed,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        TextButton(
+                            onClick = onRetrySend,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.testTag("btn_retry_send_${message.id}")
+                        ) {
+                            Text("Retry", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
 
                 Row(
@@ -2005,4 +2794,71 @@ fun AttachmentIcon(
         Spacer(modifier = Modifier.height(4.dp))
         Text(text = label, fontSize = 11.sp)
     }
+}
+
+/** Media prepared on this phone, waiting for / retrying its chunk upload. */
+private data class PendingMediaSend(
+    val prepared: PreparedRabtaMedia,
+    val content: String,
+    val type: MessageType,
+    val voiceDurationSeconds: Int = 0,
+    val replyToMessageId: String? = null,
+    val replyToSnippet: String? = null
+)
+
+/**
+ * Real GPS/network location from this phone (never a hard-coded city).
+ * Returns the freshest fix within 15 seconds, or the last known location
+ * when it is under 2 minutes old; null when location is off/unavailable.
+ * Caller must already hold ACCESS_FINE/COARSE_LOCATION permission.
+ */
+private suspend fun fetchCurrentLocation(context: Context): Location? {
+    val manager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        ?: return null
+    val providers = listOf(
+        LocationManager.GPS_PROVIDER,
+        LocationManager.NETWORK_PROVIDER,
+        LocationManager.PASSIVE_PROVIDER
+    ).filter { provider ->
+        runCatching { manager.isProviderEnabled(provider) }.getOrDefault(false)
+    }
+    if (providers.isEmpty()) return null
+    val lastKnown = providers.mapNotNull { provider ->
+        runCatching { manager.getLastKnownLocation(provider) }.getOrNull()
+    }.maxByOrNull { it.time }
+    if (lastKnown != null &&
+        System.currentTimeMillis() - lastKnown.time < 120_000L
+    ) {
+        return lastKnown
+    }
+    val fresh = withTimeoutOrNull(15_000L) {
+        suspendCancellableCoroutine<Location?> { continuation ->
+            val listener = object : LocationListener {
+                override fun onLocationChanged(location: Location) {
+                    runCatching { manager.removeUpdates(this) }
+                    if (continuation.isActive) continuation.resume(location)
+                }
+
+                @Deprecated("Deprecated in Android")
+                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+
+                override fun onProviderEnabled(provider: String) {}
+
+                override fun onProviderDisabled(provider: String) {}
+            }
+            continuation.invokeOnCancellation {
+                runCatching { manager.removeUpdates(listener) }
+            }
+            var requested = false
+            for (provider in providers) {
+                val ok = runCatching {
+                    manager.requestLocationUpdates(provider, 0L, 0f, listener)
+                    true
+                }.getOrDefault(false)
+                if (ok) requested = true
+            }
+            if (!requested && continuation.isActive) continuation.resume(null)
+        }
+    }
+    return fresh ?: lastKnown
 }

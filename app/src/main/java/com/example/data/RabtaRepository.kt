@@ -6,7 +6,6 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.util.Base64
 import androidx.core.content.ContextCompat
 import com.example.contacts.ContactSyncEngine
 import com.example.contacts.ContactSyncReport
@@ -26,8 +25,9 @@ import com.example.firebase.UserProfileRepository
 import com.example.util.ProfilePhotoCodec
 import com.example.localization.AppLanguage
 import com.example.model.*
-import com.example.security.CryptoPrimitives
 import com.example.security.DeviceKeyManager
+import com.example.security.PinHasher
+import com.example.util.RabtaNotificationHelper
 import com.google.firebase.FirebaseApp
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -154,10 +154,6 @@ class RabtaRepository(private val context: Context? = null) {
     private val _pendingAdminMfaChallenge = MutableStateFlow<String?>(null)
     val pendingAdminMfaChallenge: StateFlow<String?> = _pendingAdminMfaChallenge.asStateFlow()
 
-    // Linked Devices
-    private val _linkedDevices = MutableStateFlow<List<LinkedDeviceSession>>(emptyList())
-    val linkedDevices: StateFlow<List<LinkedDeviceSession>> = _linkedDevices.asStateFlow()
-
     private val seedCompleted = CompletableDeferred<Unit>()
 
     // Backup State
@@ -232,6 +228,9 @@ class RabtaRepository(private val context: Context? = null) {
                         prefs.copy(
                             twoStepEnabled = currentPrefs.twoStepEnabled,
                             twoStepPinHash = currentPrefs.twoStepPinHash,
+                            twoStepPinSalt = currentPrefs.twoStepPinSalt,
+                            pinFailedAttempts = currentPrefs.pinFailedAttempts,
+                            pinLockoutUntilEpoch = currentPrefs.pinLockoutUntilEpoch,
                             appLockEnabled = currentPrefs.appLockEnabled
                         )
                     } else prefs
@@ -421,6 +420,7 @@ class RabtaRepository(private val context: Context? = null) {
                 // Chat opened = read. Ack every incoming message not yet READ
                 // (not only the first loaded page) so sender ticks turn blue.
                 database.messageDao().getIncomingNotRead(chatId)
+                    .filterNot { incoming -> isBlockedSender(incoming.senderId, chatId) }
                     .forEach { incoming ->
                         chatRemoteRepo?.updateMessageStatusInCloud(chatId, incoming.messageId, MessageStatus.READ)
                         database.messageDao().updateStatus(incoming.messageId, MessageStatus.READ.name)
@@ -438,6 +438,42 @@ class RabtaRepository(private val context: Context? = null) {
         if (chatId == null || activeOpenChatId == chatId) {
             activeOpenChatId = null
         }
+    }
+
+    // ---- Blocked senders -------------------------------------------------
+    // A block is stored by Firebase uid AND by normalized phone number, so
+    // incoming cloud messages can be dropped by senderId even when the
+    // local conversation has no recipientPhone, and by phone when the uid
+    // was never resolved. Name matching is never used for blocking.
+
+    private fun blockedUidSet(): Set<String> =
+        _userPreferences.value.blockedUidsCsv.split(",")
+            .map { it.trim() }.filter { it.isNotBlank() }.toSet()
+
+    private fun blockedPhoneSet(): Set<String> =
+        _userPreferences.value.blockedPhonesCsv.split(",")
+            .map { it.trim() }.filter { it.isNotBlank() }.toSet()
+
+    private fun normalizePhoneForBlock(phone: String): String =
+        PhoneNumberHelper.normalizeToE164(phone, _currentUser.value.country.dialCode)
+            ?: phone.replace(" ", "").replace("-", "")
+
+    /** True when [senderId] (or this direct chat's peer) is blocked. */
+    fun isBlockedSender(senderId: String, chatId: String): Boolean {
+        if (senderId.isBlank() || senderId == "system") return false
+        if (senderId == activeCloudUid) return false
+        if (senderId in blockedUidSet()) return true
+        val conv = (_conversations.value + _archivedConversations.value)
+            .find { it.id == chatId }
+        if (conv != null && conv.type == ConversationType.DIRECT) {
+            val peerUids = conv.participantUidsCsv.split(",")
+                .map { it.trim() }.filter { it.isNotBlank() && it != activeCloudUid }
+            if (peerUids.any { it in blockedUidSet() }) return true
+            if (conv.recipientPhone.isNotBlank() &&
+                normalizePhoneForBlock(conv.recipientPhone) in blockedPhoneSet()
+            ) return true
+        }
+        return false
     }
 
     fun startCloudChatSync(uid: String) {
@@ -593,7 +629,15 @@ class RabtaRepository(private val context: Context? = null) {
         cloudMessageObserverJobs[chatId] = scope.launch {
             remote.observeChatMessages(chatId, uid)
                 .catch { /* Handled & logged inside FirestoreChatRepository */ }
-                .collect { remoteMessages ->
+                .collect { allRemoteMessages ->
+                    // Blocked senders: their messages are dropped here, at
+                    // the repository level, before anything is stored,
+                    // counted as unread, acked, or shown. They stay only
+                    // in the cloud; unblocking does not resurrect messages
+                    // that arrived while blocked on this phone.
+                    val remoteMessages = allRemoteMessages.filterNot { msg ->
+                        !msg.isFromMe && isBlockedSender(msg.senderId, chatId)
+                    }
                     if (remoteMessages.isEmpty()) return@collect
                     val database = db
                     if (database != null) {
@@ -841,7 +885,7 @@ class RabtaRepository(private val context: Context? = null) {
         // this device's real identity public key fingerprint.
         return ChatEncryptionInfo(
             chatId = chatId,
-            protocolName = "Message privacy is still being verified on real phones",
+            protocolName = "Message text is encrypted on this phone before cloud storage (ciphertext only); not yet verified end-to-end on two real phones. Metadata (chat members, sender name, time) is visible to the server, and chats on this phone are in a plain local database.",
             safetyNumber = "",
             localIdentityFingerprint = getDeviceKeyFingerprint(),
             groupKeyId = null,
@@ -912,24 +956,54 @@ class RabtaRepository(private val context: Context? = null) {
         prefsManager?.let { scope.launch { it.setSecurityNotifications(enabled) } }
     }
 
-    fun setTwoStepPin(enabled: Boolean, pin: String) {
-        val hash = if (enabled && pin.isNotBlank()) {
-            Base64.encodeToString(
-                CryptoPrimitives.sha256("RABTA_2SV:$pin".toByteArray(Charsets.UTF_8)),
-                Base64.NO_WRAP
-            )
-        } else ""
+    /**
+     * On-device security alert for PIN/app-lock changes, only when the user
+     * left security notifications on. This is what the Security
+     * Notifications toggle actually controls.
+     */
+    private fun postSecurityNotification(title: String, body: String) {
+        val ctx = context ?: return
+        val prefs = _userPreferences.value
+        if (!prefs.securityNotificationsEnabled || !prefs.notifySecurityAlerts) return
+        // Helper does short blocking preference/DB reads; keep off UI thread.
+        scope.launch { RabtaNotificationHelper.showSecurityNotification(ctx, title, body) }
+    }
+
+    /**
+     * Sets/changes/disables the PIN. Callers (Settings UI) must verify the
+     * current PIN first when one exists and require confirm-entry for a
+     * new PIN; this function stores only a salted PBKDF2 hash and resets
+     * the failed-attempt lockout.
+     */
+    fun setTwoStepPin(enabled: Boolean, pin: String, notify: Boolean = true) {
+        val wasEnabled = _userPreferences.value.twoStepEnabled
+        val salted = if (enabled && pin.isNotBlank()) PinHasher.hashNewPin(pin.trim()) else null
         _userPreferences.value = _userPreferences.value.copy(
             twoStepEnabled = enabled,
-            twoStepPinHash = hash,
+            twoStepPinHash = salted?.hashBase64 ?: "",
+            twoStepPinSalt = salted?.saltBase64 ?: "",
+            pinFailedAttempts = 0,
+            pinLockoutUntilEpoch = 0L,
             appLockEnabled = if (enabled) _userPreferences.value.appLockEnabled else false
         )
         prefsManager?.let {
             scope.launch {
-                it.setTwoStepPin(enabled, pin)
+                it.setTwoStepPinHash(
+                    enabled,
+                    salted?.hashBase64 ?: "",
+                    salted?.saltBase64 ?: ""
+                )
                 if (!enabled) it.setAppLockEnabled(false)
             }
         }
+        if (notify) postSecurityNotification(
+            title = "Rabta security",
+            body = when {
+                enabled && wasEnabled -> "Your Rabta PIN was changed on this phone."
+                enabled -> "Rabta PIN protection was turned on on this phone."
+                else -> "Rabta PIN protection was turned off on this phone."
+            }
+        )
     }
 
     fun setMediaVisibility(enabled: Boolean) {
@@ -953,8 +1027,19 @@ class RabtaRepository(private val context: Context? = null) {
     }
 
     fun setAppLockEnabled(enabled: Boolean) {
+        val changed = _userPreferences.value.appLockEnabled != enabled
         _userPreferences.value = _userPreferences.value.copy(appLockEnabled = enabled)
         prefsManager?.let { scope.launch { it.setAppLockEnabled(enabled) } }
+        if (changed) {
+            postSecurityNotification(
+                title = "Rabta security",
+                body = if (enabled) {
+                    "Rabta App Lock was turned on. Your PIN will be asked when you return to Rabta."
+                } else {
+                    "Rabta App Lock was turned off on this phone."
+                }
+            )
+        }
     }
 
     fun setSilenceUnknownCallers(enabled: Boolean) {
@@ -987,20 +1072,97 @@ class RabtaRepository(private val context: Context? = null) {
         prefsManager?.let { scope.launch { it.recordTermsAcceptance(version, now) } }
     }
 
-    fun verifyTwoStepPin(candidatePin: String): Boolean {
-        val storedHash = _userPreferences.value.twoStepPinHash
-        if (!_userPreferences.value.twoStepEnabled || storedHash.isBlank()) return false
-        val providedHash = Base64.encodeToString(
-            CryptoPrimitives.sha256("RABTA_2SV:${candidatePin.trim()}".toByteArray(Charsets.UTF_8)),
-            Base64.NO_WRAP
-        )
-        return storedHash == providedHash
+    sealed interface PinVerifyResult {
+        data object Success : PinVerifyResult
+        data class Wrong(val attemptsLeftBeforeLockout: Int) : PinVerifyResult
+        data class LockedOut(val remainingSeconds: Long) : PinVerifyResult
+        data object NotSet : PinVerifyResult
     }
 
-    fun changePhoneNumber(newPhone: String): Boolean {
+    /**
+     * Verifies a PIN with a persisted attempt limit: 5 wrong tries lock
+     * PIN entry for 30 seconds, doubling on each further wrong try up to
+     * 15 minutes. The lockout survives app restart (stored in DataStore),
+     * so force-closing Rabta does not reset it. A correct PIN resets the
+     * counter and migrates a legacy unsalted hash to the salted format.
+     */
+    fun verifyTwoStepPinDetailed(candidatePin: String): PinVerifyResult {
+        val prefs = _userPreferences.value
+        if (!prefs.twoStepEnabled || prefs.twoStepPinHash.isBlank()) {
+            return PinVerifyResult.NotSet
+        }
+        val now = System.currentTimeMillis()
+        if (prefs.pinLockoutUntilEpoch > now) {
+            return PinVerifyResult.LockedOut(
+                remainingSeconds = (prefs.pinLockoutUntilEpoch - now + 999L) / 1000L
+            )
+        }
+        val ok = PinHasher.verify(
+            candidatePin = candidatePin,
+            storedSaltBase64 = prefs.twoStepPinSalt,
+            storedHashBase64 = prefs.twoStepPinHash
+        )
+        if (ok) {
+            if (prefs.pinFailedAttempts != 0 || prefs.pinLockoutUntilEpoch != 0L) {
+                _userPreferences.value = prefs.copy(
+                    pinFailedAttempts = 0,
+                    pinLockoutUntilEpoch = 0L
+                )
+                prefsManager?.let { scope.launch { it.setPinAttemptState(0, 0L) } }
+            }
+            if (PinHasher.isLegacyHash(prefs.twoStepPinSalt)) {
+                // One-time migration: same PIN, now salted PBKDF2.
+                val salted = PinHasher.hashNewPin(candidatePin.trim())
+                _userPreferences.value = _userPreferences.value.copy(
+                    twoStepPinHash = salted.hashBase64,
+                    twoStepPinSalt = salted.saltBase64,
+                    pinFailedAttempts = 0,
+                    pinLockoutUntilEpoch = 0L
+                )
+                prefsManager?.let {
+                    scope.launch {
+                        it.setTwoStepPinHash(true, salted.hashBase64, salted.saltBase64)
+                    }
+                }
+            }
+            return PinVerifyResult.Success
+        }
+        val attempts = prefs.pinFailedAttempts + 1
+        val lockoutUntil = if (attempts >= PIN_MAX_ATTEMPTS) {
+            val doublings = (attempts - PIN_MAX_ATTEMPTS).coerceAtMost(5)
+            val lockSeconds = (30L shl doublings).coerceAtMost(15L * 60L)
+            now + lockSeconds * 1000L
+        } else {
+            0L
+        }
+        _userPreferences.value = prefs.copy(
+            pinFailedAttempts = attempts,
+            pinLockoutUntilEpoch = lockoutUntil
+        )
+        prefsManager?.let { scope.launch { it.setPinAttemptState(attempts, lockoutUntil) } }
+        return if (lockoutUntil > now) {
+            PinVerifyResult.LockedOut(remainingSeconds = (lockoutUntil - now) / 1000L)
+        } else {
+            PinVerifyResult.Wrong(
+                attemptsLeftBeforeLockout = (PIN_MAX_ATTEMPTS - attempts).coerceAtLeast(0)
+            )
+        }
+    }
+
+    fun verifyTwoStepPin(candidatePin: String): Boolean =
+        verifyTwoStepPinDetailed(candidatePin) is PinVerifyResult.Success
+
+    /**
+     * Local mirror of a number change that Firebase has ALREADY verified
+     * by SMS OTP and applied to the account (see
+     * RabtaAuthManager.applyChangeNumberCredential). There is deliberately
+     * no local-only number change: typing a number here without OTP must
+     * never change the account's number.
+     */
+    fun applyVerifiedPhoneNumberLocally(newPhone: String): Boolean {
         val trimmed = newPhone.trim()
         val normalized = PhoneNumberHelper.normalizeToE164(trimmed, _currentUser.value.country.dialCode)
-            ?: if (trimmed.filter { it.isDigit() }.length >= 7) trimmed else return false
+            ?: return false
         val updated = _currentUser.value.copy(phoneNumber = normalized)
         _currentUser.value = updated
         _userPreferences.value = _userPreferences.value.copy(currentUserPhone = normalized)
@@ -1034,37 +1196,138 @@ class RabtaRepository(private val context: Context? = null) {
             appendLine("Account Status: ${user.accountStatus.name}")
             appendLine("Terms Version: ${prefs.termsAcceptedVersion.ifBlank { TERMS_VERSION }} ($formattedTerms)")
             appendLine("Device Identity Fingerprint: ${getDeviceKeyFingerprint()}")
-            appendLine("Two-Step PIN: ${if (prefs.twoStepEnabled) "Enabled" else "Off"} • App Lock: ${if (prefs.appLockEnabled) "Enabled" else "Off"}")
-            appendLine("Privacy: Last Seen=${prefs.lastSeenVisibility.label}, Photo=${prefs.profilePhotoVisibility.label}, Status=${prefs.statusPrivacyScope.label}")
+            appendLine("Rabta PIN: ${if (prefs.twoStepEnabled) "Enabled" else "Off"} • App Lock: ${if (prefs.appLockEnabled) "Enabled" else "Off"}")
+            appendLine("Privacy: Photo=${prefs.profilePhotoVisibility.label}, Status=${prefs.statusPrivacyScope.label}")
             appendLine("Auto Offline SIM/SMS Fallback: ${if (prefs.autoSimFallbackEnabled) "Enabled" else "Off"}")
             appendLine("Chats: $totalChats (${_conversations.value.count { it.isFavorite }} favorites) • Messages: $totalMsgs")
-            appendLine("Contacts: ${_contacts.value.size} • Calls Logged: ${_calls.value.size} • Linked Devices: ${_linkedDevices.value.size}")
+            appendLine("Contacts: ${_contacts.value.size} • Calls Logged: ${_calls.value.size} • Linked Devices: none (this phone only; linking is coming soon)")
         }
     }
 
+    /**
+     * Real block: besides the contact flag, the sender's uid (resolved
+     * through the phone-hash directory) and normalized phone are stored
+     * in the blocked sets that [isBlockedSender] checks for every
+     * incoming cloud message and that the push service checks before
+     * notifying. Existing notifications from that chat are cancelled.
+     * Unblocking removes the same identifiers.
+     */
     fun toggleBlockedContact(contactId: String, blocked: Boolean) {
+        val contact = _contacts.value.find { it.id == contactId }
         _contacts.value = _contacts.value.map {
             if (it.id == contactId) it.copy(isBlocked = blocked) else it
         }
         db?.let { database -> scope.launch { database.contactDao().setBlocked(contactId, blocked) } }
+        val phone = contact?.phoneNumber.orEmpty()
+        if (phone.isBlank()) return
+        val normalized = normalizePhoneForBlock(phone)
+        val phones = blockedPhoneSet().toMutableSet()
+        if (blocked) phones += normalized else phones -= normalized
+        updateBlockedSets(uids = blockedUidSet(), phones = phones)
+        if (blocked) {
+            context?.let { ctx ->
+                (_conversations.value + _archivedConversations.value)
+                    .filter {
+                        it.recipientPhone.isNotBlank() &&
+                            normalizePhoneForBlock(it.recipientPhone) == normalized
+                    }
+                    .forEach { RabtaNotificationHelper.cancelChatNotification(ctx, it.id) }
+            }
+        }
+        // Resolve the uid in the background so group messages from this
+        // sender are dropped too, not only direct-chat messages.
+        val remote = chatRemoteRepo
+        if (remote != null && activeCloudUid != null) {
+            scope.launch {
+                val peerUid = remote.lookupPeerUidByPhone(
+                    phone, _currentUser.value.country.dialCode
+                )
+                if (!peerUid.isNullOrBlank()) {
+                    val uids = blockedUidSet().toMutableSet()
+                    if (blocked) uids += peerUid else uids -= peerUid
+                    updateBlockedSets(uids = uids, phones = blockedPhoneSet())
+                    if (blocked) {
+                        context?.let { ctx ->
+                            (_conversations.value + _archivedConversations.value)
+                                .filter { conv ->
+                                    peerUid in conv.participantUidsCsv.split(",")
+                                        .map { it.trim() }
+                                }
+                                .forEach {
+                                    RabtaNotificationHelper.cancelChatNotification(ctx, it.id)
+                                }
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    fun linkNewDevice(deviceName: String, platform: String) {
-        val newSession = LinkedDeviceSession(
-            id = "ld_${System.currentTimeMillis()}",
-            deviceName = deviceName,
-            platform = platform,
-            lastActive = "Just now",
-            location = "Linked via QR"
+    private fun updateBlockedSets(uids: Set<String>, phones: Set<String>) {
+        val uidsCsv = uids.filter { it.isNotBlank() }.distinct().joinToString(",")
+        val phonesCsv = phones.filter { it.isNotBlank() }.distinct().joinToString(",")
+        _userPreferences.value = _userPreferences.value.copy(
+            blockedUidsCsv = uidsCsv,
+            blockedPhonesCsv = phonesCsv
         )
-        _linkedDevices.value = listOf(newSession) + _linkedDevices.value
+        prefsManager?.let { scope.launch { it.setBlockedSets(uidsCsv, phonesCsv) } }
     }
 
-    fun logoutLinkedDevice(id: String) {
-        _linkedDevices.value = _linkedDevices.value.filterNot { it.id == id }
+    // Linked devices are NOT implemented: there is no QR pairing, session
+    // or second-device sync, so the UI says "coming soon" and no fake
+    // device list exists anywhere in the app.
+
+    /**
+     * Cloud part of account deletion, run while still signed in: own
+     * sent messages, chat threads, public key and push jobs (via
+     * FirestoreChatRepository), plus own cloud statuses. Returns a
+     * human-readable summary; failures are reported, not hidden.
+     */
+    suspend fun deleteOwnCloudChatAndStatusData(uid: String): Result<String> {
+        val failures = mutableListOf<String>()
+        val summaries = mutableListOf<String>()
+        val chatRemote = chatRemoteRepo
+        if (chatRemote != null) {
+            chatRemote.deleteOwnCloudData(uid).fold(
+                onSuccess = { summaries += it },
+                onFailure = { failures += (it.localizedMessage ?: "cloud chats") }
+            )
+        }
+        val statusRemote = statusRemoteRepo
+        if (statusRemote != null) {
+            val ownStatuses = _statusUpdates.value.filter { it.userId == uid }
+            var deletedStatuses = 0
+            ownStatuses.forEach { status ->
+                statusRemote.deleteStatusInCloud(status.id).fold(
+                    onSuccess = { deletedStatuses++ },
+                    onFailure = { failures += "one cloud status" }
+                )
+            }
+            if (ownStatuses.isNotEmpty()) {
+                summaries += "Deleted $deletedStatuses cloud statuses."
+            }
+        }
+        return if (failures.isEmpty()) {
+            Result.success(summaries.joinToString(" "))
+        } else {
+            Result.failure(
+                IllegalStateException(
+                    (summaries + failures.distinct()).joinToString(" ")
+                )
+            )
+        }
     }
 
-    fun deleteAccountData() {
+    /**
+     * Wipes everything sensitive on this phone and waits until it is
+     * actually done: Room tables (chats, messages, contacts, calls,
+     * statuses), account preferences incl. PIN hash/salt and blocked
+     * lists, the device identity keys (KeyStore + wrapped private key),
+     * the local backup file, app cache, and all notifications.
+     * Used by Delete Account and by Sign Out with "clear local data".
+     */
+    suspend fun wipeLocalSensitiveData() {
+        stopCloudChatSyncAsync()
         _messages.value = emptyMap()
         _conversations.value = emptyList()
         _archivedConversations.value = emptyList()
@@ -1074,7 +1337,7 @@ class RabtaRepository(private val context: Context? = null) {
         _statusUpdates.value = emptyList()
         _supportTickets.value = emptyList()
         _auditLogs.value = emptyList()
-        _linkedDevices.value = emptyList()
+        _allUsersForAdmin.value = emptyList()
         _adminSession.value = AdminSessionState()
         _currentUser.value = RabtaUser(
             id = "user_me",
@@ -1088,19 +1351,37 @@ class RabtaRepository(private val context: Context? = null) {
             isAdmin = false
         )
         _onboardingCompleted.value = false
+        _userPreferences.value = _userPreferences.value.copy(
+            twoStepEnabled = false,
+            twoStepPinHash = "",
+            twoStepPinSalt = "",
+            pinFailedAttempts = 0,
+            pinLockoutUntilEpoch = 0L,
+            appLockEnabled = false,
+            blockedUidsCsv = "",
+            blockedPhonesCsv = "",
+            currentUserName = "Rabta User",
+            currentUserPhone = "",
+            currentUserEmail = "",
+            currentUserPhotoUri = "",
+            backupEmail = "",
+            onboardingCompleted = false
+        )
         backupManager?.defaultBackupFile?.let { file ->
             if (file.exists()) runCatching { file.delete() }
         }
-        db?.let { database ->
-            scope.launch {
-                database.clearAllTables()
-            }
+        withContext(Dispatchers.IO) {
+            runCatching { db?.clearAllTables() }
+            runCatching { context?.cacheDir?.listFiles()?.forEach { it.deleteRecursively() } }
         }
-        prefsManager?.let {
-            scope.launch {
-                it.clearAllAccountPreferences()
-            }
-        }
+        prefsManager?.clearAllAccountPreferences()
+        deviceKeyManager?.wipeKeys()
+        context?.let { RabtaNotificationHelper.cancelAllNotifications(it) }
+    }
+
+    /** Backwards-compatible name; prefer [wipeLocalSensitiveData]. */
+    fun deleteAccountData() {
+        scope.launch { wipeLocalSensitiveData() }
     }
 
     fun createGroup(
@@ -1327,7 +1608,7 @@ class RabtaRepository(private val context: Context? = null) {
         val participantUids = (listOfNotNull(uid) + participantNames.keys).distinct()
         val count = membersCountOverride
             ?: if (participantUids.isNotEmpty()) participantUids.size
-            else maxOf(2, memberNames.size + 1)
+            else memberNames.size + 1
         val memberSummary = if (memberNames.isNotEmpty()) {
             "Members: ${(listOf("You") + memberNames).joinToString(", ")}"
         } else {
@@ -1341,6 +1622,8 @@ class RabtaRepository(private val context: Context? = null) {
             lastMessage = initialSnippet,
             lastMessageTime = "Just now",
             groupMembersCount = count,
+            // Default disappearing timer applies to new chats.
+            disappearingSeconds = _userPreferences.value.disappearingDefaultSeconds,
             participantUidsCsv = participantUids.joinToString(",")
         )
         _conversations.value = listOf(conv) + _conversations.value
@@ -1377,7 +1660,8 @@ class RabtaRepository(private val context: Context? = null) {
                         conversationTitle = title,
                         conversationType = ConversationType.GROUP,
                         participantUids = participantUids,
-                        participantNames = namesForCloud
+                        participantNames = namesForCloud,
+                        disappearingSeconds = conv.disappearingSeconds
                     ).onSuccess {
                         val syncedEpoch = System.currentTimeMillis()
                         database.messageDao().markSyncedToCloud(welcomeMsg.id, syncedEpoch, MessageStatus.SENT.name)
@@ -1475,6 +1759,7 @@ class RabtaRepository(private val context: Context? = null) {
                 recipientPhone = phone,
                 lastMessage = "Chat started",
                 lastMessageTime = timeLabel,
+                disappearingSeconds = _userPreferences.value.disappearingDefaultSeconds,
                 participantUidsCsv = participantCsv,
                 remoteSyncedAtEpoch = now
             )
@@ -1500,7 +1785,8 @@ class RabtaRepository(private val context: Context? = null) {
                 title = name.ifBlank { "Rabta Chat" },
                 type = ConversationType.DIRECT,
                 participantUids = participants,
-                participantNames = participantNames
+                participantNames = participantNames,
+                disappearingSeconds = _userPreferences.value.disappearingDefaultSeconds
             )
             db?.let { database ->
                 withContext(Dispatchers.IO) {
@@ -1535,6 +1821,7 @@ class RabtaRepository(private val context: Context? = null) {
             recipientPhone = phone,
             lastMessage = "Chat started",
             lastMessageTime = "Just now",
+            disappearingSeconds = _userPreferences.value.disappearingDefaultSeconds,
             participantUidsCsv = activeCloudUid.orEmpty()
         )
         val systemMsg = ChatMessage(
@@ -1656,6 +1943,15 @@ class RabtaRepository(private val context: Context? = null) {
         val now = System.currentTimeMillis()
         val timeLabel = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(now))
         val conv = (_conversations.value + _archivedConversations.value).find { it.id == chatId }
+        if (conv != null && conv.type == ConversationType.DIRECT && chatId != "chat_ai") {
+            val peerUid = conv.participantUidsCsv.split(",")
+                .map { it.trim() }
+                .firstOrNull { it.isNotBlank() && it != activeCloudUid }
+            val peerBlocked = (peerUid != null && isBlockedSender(peerUid, chatId)) ||
+                (conv.recipientPhone.isNotBlank() &&
+                    normalizePhoneForBlock(conv.recipientPhone) in blockedPhoneSet())
+            if (peerBlocked) return
+        }
         // The local copy stays readable on this device only. The real
         // ciphertext envelope (ciphertext + one wrapped content key per
         // recipient, sender included) is built in
@@ -2597,6 +2893,7 @@ class RabtaRepository(private val context: Context? = null) {
     }
 
     companion object {
+        const val PIN_MAX_ATTEMPTS = 5
         const val STATUS_TTL_MILLIS = 24L * 60L * 60L * 1000L
         const val TERMS_VERSION = "v5.0.0-2026"
     }

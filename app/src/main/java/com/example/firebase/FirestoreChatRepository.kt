@@ -11,6 +11,10 @@ import com.example.model.MessageStatus
 import com.example.model.MessageType
 import com.example.security.DeviceKeyManager
 import com.example.security.MessageCipher
+import com.example.util.PreparedRabtaMedia
+import com.example.util.RabtaMediaBlobStore
+import com.example.util.RabtaMediaDescriptor
+import java.io.File
 import org.json.JSONObject
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
@@ -287,7 +291,7 @@ class FirestoreChatRepository(
                 replyToSnippet?.takeIf { it.isNotBlank() }
                     ?.let { put("replyToSnippet", it.take(500)) }
                 mediaUrl?.takeIf { it.isNotBlank() }
-                    ?.let { put("mediaUrl", it.take(1000)) }
+                    ?.let { put("mediaUrl", it.take(2000)) }
             }
             .toString()
         val envelope = MessageCipher.encrypt(
@@ -372,6 +376,38 @@ class FirestoreChatRepository(
             requireUserId()
         } catch (e: Exception) {
             return Result.failure(e)
+        }
+        // A message whose only participant is me reaches nobody: the other
+        // person is not on Rabta (or the group has no other member). Fail
+        // honestly so the message stays "sending" with an error/retry,
+        // instead of earning a SENT tick for a delivery that never happens.
+        val otherParticipants = participantUids
+            .map { sanitizeFirestoreDocId(it) }
+            .filter { it.isNotBlank() && it != uid }
+            .distinct()
+        if (otherParticipants.isEmpty()) {
+            return Result.failure(
+                IllegalStateException(
+                    "This person is not on Rabta yet, so the message cannot be delivered. " +
+                        "Invite them by SIM call or Direct SMS."
+                )
+            )
+        }
+        // Local content:// / file:// media addresses exist only on this
+        // phone; uploading one would show the other phone nothing. Media
+        // must be uploaded as chunks first (uploadChatMedia) and travel
+        // as a rabta-media:// descriptor.
+        val mediaUrl = message.mediaUrl?.takeIf { it.isNotBlank() }
+        if (mediaUrl != null &&
+            !RabtaMediaDescriptor.isDescriptor(mediaUrl) &&
+            !mediaUrl.startsWith("https://") &&
+            !mediaUrl.startsWith("http://")
+        ) {
+            return Result.failure(
+                IllegalStateException(
+                    "Media was not uploaded yet, so it cannot be sent. Please attach it again."
+                )
+            )
         }
         val cleanChatId = sanitizeFirestoreDocId(message.chatId)
         val cleanMsgId = sanitizeFirestoreDocId(message.id)
@@ -750,14 +786,13 @@ class FirestoreChatRepository(
                 } else {
                     @Suppress("UNCHECKED_CAST")
                     val names = (snap.get("participantNames") as? Map<String, String>).orEmpty()
-                    transaction.update(
-                        docRef,
-                        mapOf(
-                            "participantUids" to left,
-                            "participantNames" to (names - uid),
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
+                    val updates = mutableMapOf<String, Any>(
+                        "participantUids" to left,
+                        "participantNames" to (names - uid),
+                        "updatedAt" to FieldValue.serverTimestamp()
                     )
+                    if (snap.getString("createdBy") == uid) updates["createdBy"] = left.first()
+                    transaction.update(docRef, updates)
                 }
                 left
             }.await()
@@ -859,7 +894,7 @@ class FirestoreChatRepository(
                     SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(lastMessageEpoch))
                 } else ""
             },
-            groupMembersCount = if (resolvedType == ConversationType.GROUP) maxOf(2, participantUids.size) else 0,
+            groupMembersCount = if (resolvedType == ConversationType.GROUP) participantUids.size else 0,
             disappearingSeconds = disappearingSeconds,
             participantUidsCsv = participantUids.joinToString(","),
             remoteSyncedAtEpoch = syncedEpoch
@@ -947,8 +982,265 @@ class FirestoreChatRepository(
         )
     }
 
+    fun currentUid(): String? = auth.currentUser?.uid
+
+    /**
+     * Uploads prepared chat media (voice/photo/video/document) as encrypted
+     * Firestore chunks for [participantUids]. Returns the rabta-media://
+     * descriptor to send as the message mediaUrl. The message itself must
+     * only be sent after this succeeds, so a failed upload never produces
+     * a message the other phone cannot open.
+     */
+    suspend fun uploadChatMedia(
+        prepared: PreparedRabtaMedia,
+        participantUids: List<String>,
+        onProgress: (sentChunks: Int, totalChunks: Int) -> Unit = { _, _ -> }
+    ): Result<String> {
+        val uid = auth.currentUser?.uid
+            ?: return Result.failure(IllegalStateException("Sign in first to send media."))
+        val others = participantUids.filter { it.isNotBlank() && it != uid }.distinct()
+        if (others.isEmpty()) {
+            return Result.failure(
+                IllegalStateException(
+                    "This person is not on Rabta yet, so media cannot be delivered to them."
+                )
+            )
+        }
+        return RabtaMediaBlobStore.upload(
+            db = db,
+            ownerUid = uid,
+            audienceUids = others,
+            visibility = "PARTICIPANTS",
+            prepared = prepared,
+            onProgress = onProgress
+        )
+    }
+
+    /** Downloads + decrypts chat media into the local cache; returns the file. */
+    suspend fun downloadChatMedia(
+        context: Context,
+        descriptorString: String,
+        onProgress: (gotChunks: Int, totalChunks: Int) -> Unit = { _, _ -> }
+    ): Result<File> = RabtaMediaBlobStore.downloadToCache(context, db, descriptorString, onProgress)
+
+    /** Deletes uploaded media chunks (owner only). */
+    suspend fun deleteChatMedia(descriptorString: String?): Result<Unit> =
+        RabtaMediaBlobStore.delete(db, descriptorString)
+
+    /**
+     * Live poll votes: voterUid -> chosen option index, from
+     * chats/{chatId}/messages/{messageId}/poll_votes. Votes used to be
+     * edited into the poll message text, which only the poll creator may
+     * update, so everybody else's vote silently never synced.
+     */
+    fun observePollVotes(chatId: String, messageId: String): Flow<Map<String, Int>> = flow {
+        val votesCol = db.collection(COLLECTION_CHATS)
+            .document(sanitizeFirestoreDocId(chatId))
+            .collection(COLLECTION_MESSAGES)
+            .document(sanitizeFirestoreDocId(messageId))
+            .collection(COLLECTION_POLL_VOTES)
+        emitAll(
+            votesCol.snapshots()
+                .map { snapshot ->
+                    snapshot.documents.mapNotNull { doc ->
+                        val voterUid = doc.getString("voterUid")?.takeIf { it.isNotBlank() }
+                            ?: doc.id
+                        val option = doc.getLong("optionIndex")?.toInt()
+                            ?: return@mapNotNull null
+                        voterUid to option
+                    }.toMap()
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    // A missing rules entry / offline read shows zero votes
+                    // rather than crashing the chat; voting itself reports
+                    // its own error to the user.
+                    emit(emptyMap())
+                }
+        )
+    }
+
+    /**
+     * Casts (or, when tapping the same option again, withdraws) my poll
+     * vote. One vote document per user, so counts on every phone agree.
+     */
+    suspend fun voteOnPoll(
+        chatId: String,
+        messageId: String,
+        optionIndex: Int
+    ): Result<Unit> {
+        val uid = auth.currentUser?.uid
+            ?: return Result.failure(IllegalStateException("Sign in first to vote."))
+        val voteRef = db.collection(COLLECTION_CHATS)
+            .document(sanitizeFirestoreDocId(chatId))
+            .collection(COLLECTION_MESSAGES)
+            .document(sanitizeFirestoreDocId(messageId))
+            .collection(COLLECTION_POLL_VOTES)
+            .document(uid)
+        return try {
+            val existing = voteRef.get().await()
+            val existingOption = existing.getLong("optionIndex")?.toInt()
+            if (existing.exists() && existingOption == optionIndex) {
+                voteRef.delete().await()
+            } else {
+                voteRef.set(
+                    mapOf(
+                        "voterUid" to uid,
+                        "optionIndex" to optionIndex,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(
+                IllegalStateException(
+                    "Vote could not be sent: ${e.localizedMessage ?: "check internet and try again."}"
+                )
+            )
+        }
+    }
+
+    /**
+     * Account-deletion wipe for cloud chat data, run while still signed in.
+     *
+     * Deletes, as far as the security rules allow this user to:
+     * - public_keys/{uid} (this device's published identity key),
+     * - every message this user sent, in every chat they are part of,
+     * - direct-chat thread documents and groups where this user is the
+     *   only remaining participant,
+     * - pending push jobs addressed to or sent by this user.
+     * In a group with other members the user is removed from the
+     * participant list instead of deleting other people's thread.
+     * Other participants' own messages are never touched: Firestore rules
+     * (rightly) do not let one user delete another's messages, so a direct
+     * chat's incoming messages may remain in the cloud under the other
+     * participant. Every failure is collected and returned, not swallowed.
+     */
+    suspend fun deleteOwnCloudData(uid: String): Result<String> {
+        val cleanUid = uid.trim()
+        if (cleanUid.isBlank() || auth.currentUser?.uid != cleanUid) {
+            return Result.failure(IllegalStateException("Sign in first."))
+        }
+        val failures = mutableListOf<String>()
+        var deletedMessages = 0
+        var deletedThreads = 0
+        var leftGroups = 0
+
+        try {
+            db.collection(COLLECTION_PUBLIC_KEYS).document(cleanUid).delete().await()
+            publishedKeyForUid = null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failures += "public key"
+        }
+
+        val threads = try {
+            db.collection(COLLECTION_CHATS)
+                .whereArrayContains("participantUids", cleanUid)
+                .get().await().documents
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failures += "chat list"
+            emptyList()
+        }
+
+        for (threadDoc in threads) {
+            val chatId = threadDoc.id
+            try {
+                val ownMessages = threadDoc.reference.collection(COLLECTION_MESSAGES)
+                    .whereEqualTo("senderId", cleanUid)
+                    .get().await().documents
+                // Firestore batches cap at 500 writes; chunk well below it.
+                ownMessages.chunked(400).forEach { chunk ->
+                    val batch = db.batch()
+                    chunk.forEach { batch.delete(it.reference) }
+                    batch.commit().await()
+                    deletedMessages += chunk.size
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failures += "own messages in one chat"
+            }
+
+            try {
+                @Suppress("UNCHECKED_CAST")
+                val participants = (threadDoc.get("participantUids") as? List<String>)
+                    .orEmpty().filter { it.isNotBlank() }
+                val type = threadDoc.getString("type") ?: "DIRECT"
+                val remaining = participants.filterNot { it == cleanUid }
+                when {
+                    remaining.isEmpty() -> {
+                        threadDoc.reference.delete().await()
+                        deletedThreads++
+                    }
+                    type == "GROUP" -> {
+                        @Suppress("UNCHECKED_CAST")
+                        val names = (threadDoc.get("participantNames") as? Map<String, String>)
+                            .orEmpty()
+                        threadDoc.reference.update(
+                            mapOf(
+                                "participantUids" to remaining,
+                                "participantNames" to (names - cleanUid),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                        leftGroups++
+                    }
+                    else -> {
+                        // Direct chat: the thread also belongs to the other
+                        // person; deleting it would need their messages too.
+                        // Our own messages above are already gone.
+                        threadDoc.reference.delete().await()
+                        deletedThreads++
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failures += "one chat thread"
+            }
+        }
+
+        for (field in listOf("recipientUid", "senderId")) {
+            try {
+                val jobs = db.collection(COLLECTION_PUSH_JOBS)
+                    .whereEqualTo(field, cleanUid)
+                    .get().await().documents
+                jobs.chunked(400).forEach { chunk ->
+                    val batch = db.batch()
+                    chunk.forEach { batch.delete(it.reference) }
+                    batch.commit().await()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failures += "pending notifications"
+            }
+        }
+
+        val summary = "Deleted $deletedMessages sent messages, " +
+            "$deletedThreads chat threads, left $leftGroups groups."
+        return if (failures.isEmpty()) {
+            Result.success(summary)
+        } else {
+            Result.failure(
+                IllegalStateException(
+                    summary + " Could not delete: " +
+                        failures.distinct().joinToString(", ") + "."
+                )
+            )
+        }
+    }
+
     companion object {
         const val COLLECTION_CHATS = "chats"
+        const val COLLECTION_POLL_VOTES = "poll_votes"
         const val COLLECTION_MESSAGES = "messages"
         const val COLLECTION_DIRECTORY = "rabta_directory"
         const val COLLECTION_PUBLIC_KEYS = "public_keys"

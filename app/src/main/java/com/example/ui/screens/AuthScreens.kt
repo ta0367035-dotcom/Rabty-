@@ -548,7 +548,7 @@ fun PhoneRegistrationScreen(viewModel: RabtaViewModel, language: AppLanguage) {
                             } else {
                                 when (selectedCountry.code) {
                                     "PK" -> "Enter a valid Pakistan number (e.g. 0300 1234567)"
-                                    "SA" -> "Enter a valid Saudi Arabia number (e.g. 059 405 8394)"
+                                    "SA" -> "Enter a valid Saudi Arabia number (e.g. 050 123 4567)"
                                     else -> "Enter a valid mobile number for ${selectedCountry.name}"
                                 }
                             },
@@ -579,7 +579,7 @@ fun PhoneRegistrationScreen(viewModel: RabtaViewModel, language: AppLanguage) {
                                 if (isSmsConfigIssue) {
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Text(
-                                        text = "Please use the free Email or Google login above — no SMS code is needed.",
+                                        text = "Rabta login is by mobile number only — there is no email or Google login. SMS sending is not switched on yet, so please try again later.",
                                         color = MaterialTheme.colorScheme.onErrorContainer,
                                         fontSize = 12.sp
                                     )

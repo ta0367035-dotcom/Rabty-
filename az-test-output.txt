@@ -1,18 +1,18 @@
 ==============================================================================
 RABTA A-TO-Z STATIC TEST / AUDIT  (Python, no Java - source audit only)
 Root: /home/hatch/workspace/proactivity/rabta-work-20261230
-Kotlin main files scanned: 65
+Kotlin main files scanned: 72
 NOTE: static audit only - OTP SMS, 2-phone chat, SIM call/SMS and
       call quality still need a real phone test. PASS here != phone proof.
 ==============================================================================
 
 --- A Login OTP (phone-only) ---
   1. [PASS] Phone OTP send wired (Firebase PhoneAuth)
-       app/src/main/java/com/example/firebase/RabtaAuthManager.kt:123
+       app/src/main/java/com/example/firebase/RabtaAuthManager.kt:134
   2. [PASS] OTP verify wired, 6-digit, wrong code rejected by Firebase
-       verify=app/src/main/java/com/example/firebase/RabtaAuthManager.kt:220 ui6digit=app/src/main/java/com/example/ui/screens/AuthScreens.kt:801
+       verify=app/src/main/java/com/example/firebase/RabtaAuthManager.kt:231 ui6digit=app/src/main/java/com/example/ui/screens/AuthScreens.kt:801
   3. [PASS] Dashboard requires verified phoneNumber (email/Google-only session rejected)
-       app/src/main/java/com/example/ui/RabtaViewModel.kt:444
+       app/src/main/java/com/example/ui/RabtaViewModel.kt:480
   4. [PASS] No email/Google login screen routed in UI
        AuthScreens/MainActivity have no email/Google login call
   5. [PASS] Dead email/Google auth code fully removed (ViewModel + AuthManager)
@@ -22,25 +22,25 @@ NOTE: static audit only - OTP SMS, 2-phone chat, SIM call/SMS and
 
 --- B Email = backup only ---
   7. [PASS] Backup email field + save flow exists
-       app/src/main/java/com/example/ui/RabtaViewModel.kt:756
+       app/src/main/java/com/example/ui/RabtaViewModel.kt:834
   8. [PASS] Backup-email verification util: 6-digit code, SHA-256 hash, 15-min expiry
        util/BackupEmailVerification.kt
   9. [PASS] Backup email verification actually called from UI/ViewModel (code sent + checked)
-       app/src/main/java/com/example/ui/RabtaViewModel.kt:758
+       app/src/main/java/com/example/ui/RabtaViewModel.kt:836
  10. [PASS] Email not used as login identity in profile save (phone is identity)
-       app/src/main/java/com/example/ui/RabtaViewModel.kt:655
+       app/src/main/java/com/example/ui/RabtaViewModel.kt:732
 
 --- C Chat + ticks ---
  11. [PASS] Ticks enum = SENDING, SENT, DELIVERED, READ
        MessageStatus=['SENDING', 'SENT', 'DELIVERED', 'READ']
  12. [PASS] Tick UI: single tick SENT, double DELIVERED, blue double READ
-       app/src/main/java/com/example/ui/screens/ChatDetailScreen.kt:1965
+       app/src/main/java/com/example/ui/screens/ChatDetailScreen.kt:2754
  13. [PASS] Send message: local save + Firestore cloud sync
-       repo=app/src/main/java/com/example/data/RabtaRepository.kt:1645 cloud=app/src/main/java/com/example/firebase/FirestoreChatRepository.kt:363
+       repo=app/src/main/java/com/example/data/RabtaRepository.kt:1932 cloud=app/src/main/java/com/example/firebase/FirestoreChatRepository.kt:367
  14. [PASS] Receive messages: realtime listener on Firestore
-       app/src/main/java/com/example/firebase/FirestoreChatRepository.kt:144
+       app/src/main/java/com/example/firebase/FirestoreChatRepository.kt:148
  15. [PASS] DELIVERED/READ transitions pushed to cloud (read receipts respected)
-       cloud=app/src/main/java/com/example/firebase/FirestoreChatRepository.kt:532
+       cloud=app/src/main/java/com/example/firebase/FirestoreChatRepository.kt:568
  16. [PASS] Firestore rules: only participants read/write chat + messages, senderId==uid
        firestore.rules default-deny + participant scope
  17. [PASS] Message types cover text/voice/image/video/document/location/contact/poll
@@ -50,7 +50,7 @@ NOTE: static audit only - OTP SMS, 2-phone chat, SIM call/SMS and
  18. [PASS] Post status + viewed tracking + reply/react/delete
        RabtaRepository status functions
  19. [PASS] Status expires after 24h (TTL + purge)
-       app/src/main/java/com/example/data/RabtaRepository.kt:203
+       app/src/main/java/com/example/data/RabtaRepository.kt:199
  20. [PASS] Status screen exists with seen-by viewers
        ui/screens/StatusScreen.kt
  21. [PASS] Status synced to other phones (Firestore status collection + rules)
@@ -68,27 +68,27 @@ NOTE: static audit only - OTP SMS, 2-phone chat, SIM call/SMS and
 
 --- F Groups ---
  26. [PASS] Create group + group conversation type + groups screen
-       app/src/main/java/com/example/data/RabtaRepository.kt:1106
+       app/src/main/java/com/example/data/RabtaRepository.kt:1387
  27. [PASS] Add/remove/leave group members after creation
-       app/src/main/java/com/example/data/RabtaRepository.kt:1204
+       app/src/main/java/com/example/data/RabtaRepository.kt:1485
  28. [PASS] Group participant limit consistent app vs rules (<=50)
        firestore.rules participantUids <= 50
 
 --- G Archive, starred, search ---
  29. [PASS] Archive/unarchive chat + archived screen + persistence
-       app/src/main/java/com/example/data/RabtaRepository.kt:752
+       app/src/main/java/com/example/data/RabtaRepository.kt:796
  30. [PASS] Star/unstar message + starred list screen
-       app/src/main/java/com/example/data/RabtaRepository.kt:1891
+       app/src/main/java/com/example/data/RabtaRepository.kt:2187
  31. [PASS] Global search (contacts + direct + group + messages)
-       app/src/main/java/com/example/data/RabtaRepository.kt:688
+       app/src/main/java/com/example/data/RabtaRepository.kt:732
  32. [PASS] Search inside a chat
-       app/src/main/java/com/example/data/RabtaRepository.kt:733
+       app/src/main/java/com/example/data/RabtaRepository.kt:777
 
 --- H Backup encryption ---
  33. [PASS] Backup crypto: PBKDF2-HMAC-SHA256 100k iterations + AES-256-GCM, random salt/IV
        security/CryptoPrimitives.kt
  34. [PASS] Encrypted backup export + restore with passphrase (>=6 chars) + checksum
-       export=app/src/main/java/com/example/data/backup/EncryptedBackupManager.kt:50
+       export=app/src/main/java/com/example/data/backup/EncryptedBackupManager.kt:106
  35. [PASS] No hardcoded/default backup passphrase in code
        none
  36. [PASS] allowBackup=false in manifest (no plain Android cloud backup)
@@ -96,17 +96,17 @@ NOTE: static audit only - OTP SMS, 2-phone chat, SIM call/SMS and
 
 --- I SIM call / SMS ---
  37. [PASS] SIM detection (dual-SIM subscriptions)
-       app/src/main/java/com/example/communication/SimTelecomManager.kt:37
+       app/src/main/java/com/example/communication/SimTelecomManager.kt:64
  38. [PASS] SIM call via TelecomManager/PhoneAccountHandle, ACTION_CALL with permission else ACTION_DIAL
-       app/src/main/java/com/example/communication/SimTelecomManager.kt:109
+       app/src/main/java/com/example/communication/SimTelecomManager.kt:135
  39. [PASS] Direct SMS via SmsManager per-SIM + sent/delivered tracking + multipart
-       app/src/main/java/com/example/communication/SimTelecomManager.kt:162
+       app/src/main/java/com/example/communication/SimTelecomManager.kt:205
  40. [PASS] SMS composer fallback when direct SMS not possible
-       app/src/main/java/com/example/communication/SimTelecomManager.kt:266
+       app/src/main/java/com/example/communication/SimTelecomManager.kt:355
 
 --- J Admin gate ---
  41. [PASS] Fake local admin disabled: authenticateSuperAdmin always refuses
-       app/src/main/java/com/example/data/RabtaRepository.kt:2207
+       app/src/main/java/com/example/data/RabtaRepository.kt:2503
  42. [PASS] No hardcoded admin password / personal admin email in main source
        no hardcoded admin credential literal
  43. [PASS] New/default user isAdmin=false
@@ -114,15 +114,15 @@ NOTE: static audit only - OTP SMS, 2-phone chat, SIM call/SMS and
  44. [PASS] Real server-side admin (Firestore admins/{uid} in rules)
        no admins collection in firestore.rules -> admin panel cannot work yet
  45. [PASS] Admin screen not reachable from normal UI navigation
-       app/src/main/java/com/example/ui/RabtaViewModel.kt:465
+       app/src/main/java/com/example/ui/RabtaViewModel.kt:501
 
 --- K Languages ---
  46. [PASS] Exactly 18 languages in AppLanguage enum
        count=18 codes=['ur', 'ar', 'en', 'hi', 'pa', 'fa', 'ps', 'bn', 'tr', 'id', 'ms', 'fr', 'es', 'de', 'pt', 'ru', 'zh', 'ja']
  47. [PASS] Every language has a translation map
-       maps={'URDU': 65, 'ARABIC': 65, 'ENGLISH': 65, 'HINDI': 65, 'PUNJABI': 65, 'PERSIAN': 65, 'PASHTO': 65, 'BENGALI': 65, 'TURKISH': 65, 'INDONESIAN': 65, 'MALAY': 65, 'FRENCH': 65, 'SPANISH': 65, 'GERMAN': 65, 'PORTUGUESE': 65, 'RUSSIAN': 65, 'CHINESE': 65, 'JAPANESE': 65}
+       maps={'URDU': 96, 'ARABIC': 96, 'ENGLISH': 96, 'HINDI': 96, 'PUNJABI': 96, 'PERSIAN': 96, 'PASHTO': 96, 'BENGALI': 96, 'TURKISH': 96, 'INDONESIAN': 96, 'MALAY': 96, 'FRENCH': 96, 'SPANISH': 96, 'GERMAN': 96, 'PORTUGUESE': 96, 'RUSSIAN': 96, 'CHINESE': 96, 'JAPANESE': 96}
  48. [PASS] All languages complete vs English keys (no English fallback mixing)
-       all 65 keys in every language
+       all 96 keys in every language
  49. [PASS] RTL flag set for Urdu/Arabic/Punjabi/Persian/Pashto
        AppLanguage isRtl
 
@@ -142,7 +142,7 @@ NOTE: static audit only - OTP SMS, 2-phone chat, SIM call/SMS and
  55. [PASS] Manifest permissions = expected 11, nothing extra (no READ_SMS/location/storage)
        declared=['ACCESS_NETWORK_STATE', 'CALL_PHONE', 'CAMERA', 'INTERNET', 'POST_NOTIFICATIONS', 'READ_CONTACTS', 'READ_PHONE_STATE', 'RECORD_AUDIO', 'REQUEST_INSTALL_PACKAGES', 'SEND_SMS', 'VIBRATE']
  56. [PASS] Every dangerous permission is runtime-requested in code
-       runtime-referenced=['CALL_PHONE', 'CAMERA', 'POST_NOTIFICATIONS', 'READ_CONTACTS', 'READ_PHONE_STATE', 'RECORD_AUDIO', 'SEND_SMS']; never requested=[]
+       runtime-referenced=['ACCESS_COARSE_LOCATION', 'ACCESS_FINE_LOCATION', 'CALL_PHONE', 'CAMERA', 'POST_NOTIFICATIONS', 'READ_CALL_LOG', 'READ_CONTACTS', 'READ_PHONE_STATE', 'RECORD_AUDIO', 'SEND_SMS']; never requested=[]
  57. [PASS] FileProvider not exported, MainActivity only exported component
        AndroidManifest.xml
 
@@ -160,7 +160,7 @@ NOTE: static audit only - OTP SMS, 2-phone chat, SIM call/SMS and
  62. [PASS] Message ciphertext (not plaintext) is what leaves the phone
        only ciphertext sent
  63. [PASS] Internet voice/video call claim matches a real WebRTC/VoIP engine
-       WebRTC engine present=False; internet-call claims in ui/=0; honest coming-soon notice in ViewModel=app/src/main/java/com/example/ui/RabtaViewModel.kt:94
+       WebRTC engine present=False; internet-call claims in ui/=0; honest coming-soon notice in ViewModel=app/src/main/java/com/example/ui/RabtaViewModel.kt:95
  64. [PASS] No fake call-link domain shown to users
        none
  65. [PASS] Encryption protocol label empty by default (model + entity)
@@ -174,7 +174,7 @@ NOTE: static audit only - OTP SMS, 2-phone chat, SIM call/SMS and
  68. [PASS] All res XML + AndroidManifest well-formed
        12 XML files parsed OK
  69. [PASS] Version set (versionName/versionCode present)
-       versionName=5.0.3 versionCode=50003
+       versionName=5.0.4 versionCode=50004
  70. [PASS] No demo/fake seed chats or contacts (only Rabta AI assistant)
        RabtaSeedData demo-name scan
 
@@ -183,8 +183,44 @@ NOTE: static audit only - OTP SMS, 2-phone chat, SIM call/SMS and
  72. [PASS] Update checks version.json and compares versionCode
  73. [PASS] Update downloads APK and opens installer over old app
  74. [PASS] REQUEST_INSTALL_PACKAGES declared (remove before Play)
- 75. [PASS] version.json matches gradle version
+ 75. [FAIL] version.json matches gradle version
+
+--- Z WhatsApp parity ---
+ 76. [PASS] Chat wallpaper setting
+       chatWallpaper
+ 77. [PASS] View once message
+       isViewOnce
+ 78. [PASS] Broadcast list helper
+       broadcastTargets
+ 79. [PASS] Status viewer WhatsApp duration
+       statusViewerMillis
+ 80. [PASS] Communities/Channels honest coming-soon or removed
+       communities
+ 81. [PASS] Linked devices honest truth
+       linking other devices is coming soon
+ 82. [PASS] Reactions
+       reaction
+ 83. [PASS] Reply
+       replyToMessageId
+ 84. [PASS] Forward
+       forward
+ 85. [PASS] Star
+       isStarred
+ 86. [PASS] Pin chat
+       isPinned
+ 87. [PASS] Archive
+       isArchived
+ 88. [PASS] Mute
+       isMuted
+ 89. [PASS] Block
+       block
+ 90. [PASS] Disappearing messages
+       disappearingSeconds
+ 91. [PASS] Group info/members
+       groupMembersCount
 
 ==============================================================================
-TOTAL: 75 checks | PASS: 75 | FAIL: 0
+TOTAL: 91 checks | PASS: 90 | FAIL: 1
+FAILED CHECKS:
+  75. [16. In-app update] version.json matches gradle version
 ==============================================================================

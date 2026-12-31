@@ -62,6 +62,9 @@ def send_one(db, job_ref, job: dict) -> str:
             "body": "New group message" if is_group else "New message",
             "type": "group" if is_group else "chat",
             "chatId": job.get("chatId", ""),
+            # Lets the phone drop pushes from blocked senders and honour
+            # mute/notification settings before showing anything.
+            "senderId": job.get("senderId", ""),
         },
         token=token,
         android=messaging.AndroidConfig(

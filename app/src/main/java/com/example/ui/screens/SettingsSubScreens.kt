@@ -36,13 +36,13 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.credentials.CredentialManager
 import com.example.data.preferences.VisibilityScope
+import com.example.firebase.findActivity
+import com.example.security.PinHasher
 import com.example.ui.RabtaViewModel
 import com.example.ui.Screen
 import com.example.ui.components.RabtaOutlinedNumberField
 import com.example.ui.theme.*
 import com.example.util.RabtaNotificationHelper
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.drop
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -55,6 +55,8 @@ fun AccountSecurityScreen(viewModel: RabtaViewModel) {
     val currentUser by viewModel.repository.currentUser.collectAsState()
 
     var showPinDialog by remember { mutableStateOf(false) }
+    // "set" = set/change PIN, "disablePin", "disableAppLock" (current PIN required)
+    var pinDialogMode by remember { mutableStateOf("set") }
     var enableAppLockAfterPin by remember { mutableStateOf(false) }
     var showChangePhoneDialog by remember { mutableStateOf(false) }
     var showAccountInfoDialog by remember { mutableStateOf(false) }
@@ -116,7 +118,7 @@ fun AccountSecurityScreen(viewModel: RabtaViewModel) {
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("Security Notifications", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                                Text("Notify about account security changes", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("On this phone, when your PIN or App Lock changes", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             Switch(
                                 checked = prefs.securityNotificationsEnabled,
@@ -128,15 +130,20 @@ fun AccountSecurityScreen(viewModel: RabtaViewModel) {
                         Row(
                             modifier = Modifier.fillMaxWidth().clickable {
                                 enableAppLockAfterPin = false
+                                pinDialogMode = "set"
                                 showPinDialog = true
                             }.padding(vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("Two-Step Verification PIN", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                Text("Rabta PIN", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                                 Text(
-                                    if (prefs.twoStepEnabled) "Enabled • 6-digit PIN active" else "Disabled • Tap to configure PIN",
+                                    if (prefs.twoStepEnabled) {
+                                        "Enabled - locks this app on this phone (login is still by SMS code)"
+                                    } else {
+                                        "Disabled - tap to set a 6-digit PIN for App Lock"
+                                    },
                                     fontSize = 12.sp,
                                     color = if (prefs.twoStepEnabled) RabtaGreenPrimary else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -150,12 +157,12 @@ fun AccountSecurityScreen(viewModel: RabtaViewModel) {
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("App Lock (Require 6-Digit PIN)", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                Text("App Lock (Require PIN)", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                                 Text(
                                     if (prefs.appLockEnabled && prefs.twoStepEnabled) {
-                                        "Active • PIN required when opening Rabta"
+                                        "Active - PIN required when you return to Rabta"
                                     } else {
-                                        "Protect chats on launch using your Two-Step PIN"
+                                        "Ask for your PIN when you return to Rabta"
                                     },
                                     fontSize = 12.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -164,12 +171,19 @@ fun AccountSecurityScreen(viewModel: RabtaViewModel) {
                             Switch(
                                 checked = prefs.appLockEnabled && prefs.twoStepEnabled,
                                 onCheckedChange = { enabled ->
-                                    if (enabled && !prefs.twoStepEnabled) {
-                                        enableAppLockAfterPin = true
-                                        showPinDialog = true
-                                        Toast.makeText(context, "Set your 6-digit Two-Step PIN first", Toast.LENGTH_SHORT).show()
-                                    } else {
-                                        viewModel.repository.setAppLockEnabled(enabled)
+                                    when {
+                                        enabled && !prefs.twoStepEnabled -> {
+                                            enableAppLockAfterPin = true
+                                            pinDialogMode = "set"
+                                            showPinDialog = true
+                                            Toast.makeText(context, "Set your 6-digit PIN first", Toast.LENGTH_SHORT).show()
+                                        }
+                                        !enabled && prefs.twoStepEnabled -> {
+                                            // Turning App Lock off needs the current PIN.
+                                            pinDialogMode = "disableAppLock"
+                                            showPinDialog = true
+                                        }
+                                        else -> viewModel.repository.setAppLockEnabled(enabled)
                                     }
                                 },
                                 modifier = Modifier.testTag("switch_app_lock")
@@ -183,7 +197,7 @@ fun AccountSecurityScreen(viewModel: RabtaViewModel) {
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("Change Phone Number", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                                Text("Current: ${currentUser.phoneNumber}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("Current: ${currentUser.phoneNumber} - new number is verified by SMS code", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             Icon(Icons.Default.ChevronRight, contentDescription = null)
                         }
@@ -226,30 +240,87 @@ fun AccountSecurityScreen(viewModel: RabtaViewModel) {
     }
 
     if (showPinDialog) {
-        val pinState = rememberTextFieldState("")
-        val pin = pinState.text.toString()
+        val currentPinState = rememberTextFieldState("")
+        val newPinState = rememberTextFieldState("")
+        val confirmPinState = rememberTextFieldState("")
         var pinError by remember { mutableStateOf<String?>(null) }
-        LaunchedEffect(pinState) {
-            snapshotFlow { pinState.text.toString() }
-                .distinctUntilChanged()
-                .drop(1)
-                .collect { pinError = null }
+        val isSetMode = pinDialogMode == "set"
+        fun closePinDialog() {
+            enableAppLockAfterPin = false
+            pinDialogMode = "set"
+            showPinDialog = false
+        }
+        fun verifyCurrentPin(): Boolean {
+            return when (val result =
+                viewModel.repository.verifyTwoStepPinDetailed(currentPinState.text.toString())) {
+                is com.example.data.RabtaRepository.PinVerifyResult.Success -> true
+                is com.example.data.RabtaRepository.PinVerifyResult.Wrong -> {
+                    pinError = "Current PIN is wrong. " +
+                        "${result.attemptsLeftBeforeLockout} tries left before a wait."
+                    false
+                }
+                is com.example.data.RabtaRepository.PinVerifyResult.LockedOut -> {
+                    pinError = "Too many wrong PINs. Wait ${result.remainingSeconds} seconds."
+                    false
+                }
+                is com.example.data.RabtaRepository.PinVerifyResult.NotSet -> true
+            }
         }
         AlertDialog(
-            onDismissRequest = { showPinDialog = false },
-            title = { Text("Two-Step Verification", fontWeight = FontWeight.Bold) },
+            onDismissRequest = { closePinDialog() },
+            title = {
+                Text(
+                    when (pinDialogMode) {
+                        "disablePin" -> "Turn Off PIN"
+                        "disableAppLock" -> "Turn Off App Lock"
+                        else -> if (prefs.twoStepEnabled) "Change PIN" else "Set PIN"
+                    },
+                    fontWeight = FontWeight.Bold
+                )
+            },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Set a 6-digit PIN stored securely via SHA-256 hash.", fontSize = 13.sp)
-                    RabtaOutlinedNumberField(
-                        state = pinState,
-                        allowSpaceAndDash = false,
-                        allowPlus = false,
-                        maxLength = 6,
-                        maskDigits = true,
-                        label = { Text("6-digit PIN") },
-                        modifier = Modifier.fillMaxWidth().testTag("two_step_pin_input")
+                    Text(
+                        when (pinDialogMode) {
+                            "disablePin" -> "Enter your current PIN to turn PIN protection off."
+                            "disableAppLock" -> "Enter your current PIN to turn App Lock off."
+                            else -> "This PIN locks Rabta on this phone. Login is still by SMS code. " +
+                                "If you forget the PIN, it cannot be recovered - you would need to " +
+                                "clear the app data and sign in again."
+                        },
+                        fontSize = 13.sp
                     )
+                    if (prefs.twoStepEnabled) {
+                        RabtaOutlinedNumberField(
+                            state = currentPinState,
+                            allowSpaceAndDash = false,
+                            allowPlus = false,
+                            maxLength = 6,
+                            maskDigits = true,
+                            label = { Text("Current PIN") },
+                            modifier = Modifier.fillMaxWidth().testTag("current_pin_input")
+                        )
+                    }
+                    if (isSetMode) {
+                        RabtaOutlinedNumberField(
+                            state = newPinState,
+                            allowSpaceAndDash = false,
+                            allowPlus = false,
+                            maxLength = 6,
+                            maskDigits = true,
+                            label = { Text("New 6-digit PIN") },
+                            modifier = Modifier.fillMaxWidth().testTag("two_step_pin_input")
+                        )
+                        RabtaOutlinedNumberField(
+                            state = confirmPinState,
+                            allowSpaceAndDash = false,
+                            allowPlus = false,
+                            maxLength = 6,
+                            maskDigits = true,
+                            label = { Text("Enter new PIN again") },
+                            modifier = Modifier.fillMaxWidth().testTag("confirm_pin_input")
+                        )
+                    }
                     pinError?.let {
                         Text(it, fontSize = 12.sp, color = RabtaCallRed)
                     }
@@ -258,56 +329,120 @@ fun AccountSecurityScreen(viewModel: RabtaViewModel) {
             confirmButton = {
                 Button(
                     onClick = {
-                        if (pin.length == 6) {
-                            viewModel.repository.setTwoStepPin(true, pin)
-                            if (enableAppLockAfterPin) {
-                                viewModel.repository.setAppLockEnabled(true)
-                                enableAppLockAfterPin = false
+                        when (pinDialogMode) {
+                            "disablePin" -> {
+                                if (verifyCurrentPin()) {
+                                    viewModel.repository.setTwoStepPin(false, "")
+                                    Toast.makeText(context, "PIN turned off", Toast.LENGTH_SHORT).show()
+                                    closePinDialog()
+                                }
                             }
-                            Toast.makeText(context, "Two-Step Verification Enabled", Toast.LENGTH_SHORT).show()
-                            showPinDialog = false
-                        } else {
-                            pinError = "PIN must be exactly 6 digits."
+                            "disableAppLock" -> {
+                                if (verifyCurrentPin()) {
+                                    viewModel.repository.setAppLockEnabled(false)
+                                    Toast.makeText(context, "App Lock turned off", Toast.LENGTH_SHORT).show()
+                                    closePinDialog()
+                                }
+                            }
+                            else -> {
+                                val newPin = newPinState.text.toString()
+                                val confirmPin = confirmPinState.text.toString()
+                                when {
+                                    prefs.twoStepEnabled && !verifyCurrentPin() -> Unit
+                                    newPin.length != 6 ->
+                                        pinError = "PIN must be exactly 6 digits."
+                                    PinHasher.isWeakPin(newPin) ->
+                                        pinError = "This PIN is too easy to guess. Choose a different PIN."
+                                    newPin != confirmPin ->
+                                        pinError = "The two new PINs do not match. Enter them again."
+                                    prefs.twoStepEnabled &&
+                                        newPin == currentPinState.text.toString() ->
+                                        pinError = "New PIN must be different from the current PIN."
+                                    else -> {
+                                        viewModel.repository.setTwoStepPin(true, newPin)
+                                        if (enableAppLockAfterPin) {
+                                            viewModel.repository.setAppLockEnabled(true)
+                                        }
+                                        Toast.makeText(
+                                            context,
+                                            if (prefs.twoStepEnabled) "PIN changed" else "PIN turned on",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                        closePinDialog()
+                                    }
+                                }
+                            }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = RabtaGreenPrimary)
-                ) { Text("Enable PIN") }
+                ) {
+                    Text(
+                        when (pinDialogMode) {
+                            "disablePin" -> "Turn Off PIN"
+                            "disableAppLock" -> "Turn Off App Lock"
+                            else -> if (prefs.twoStepEnabled) "Change PIN" else "Turn On PIN"
+                        }
+                    )
+                }
             },
             dismissButton = {
                 Row {
-                    if (prefs.twoStepEnabled) {
+                    if (prefs.twoStepEnabled && isSetMode) {
                         TextButton(onClick = {
-                            viewModel.repository.setTwoStepPin(false, "")
-                            enableAppLockAfterPin = false
-                            showPinDialog = false
-                        }) { Text("Disable", color = RabtaCallRed) }
+                            pinError = null
+                            pinDialogMode = "disablePin"
+                        }) { Text("Turn Off PIN", color = RabtaCallRed) }
                     }
-                    TextButton(onClick = {
-                        enableAppLockAfterPin = false
-                        showPinDialog = false
-                    }) { Text("Cancel") }
+                    TextButton(onClick = { closePinDialog() }) { Text("Cancel") }
                 }
             }
         )
     }
 
     if (showChangePhoneDialog) {
-        val newPhoneState = rememberTextFieldState(currentUser.phoneNumber)
-        val newPhone = newPhoneState.text.toString()
+        val newPhoneState = rememberTextFieldState("")
+        val otpState = rememberTextFieldState("")
+        var codeSent by remember { mutableStateOf(false) }
+        var busy by remember { mutableStateOf(false) }
         var phoneError by remember { mutableStateOf<String?>(null) }
+        var phoneInfo by remember { mutableStateOf<String?>(null) }
         AlertDialog(
-            onDismissRequest = { showChangePhoneDialog = false },
+            onDismissRequest = { if (!busy) showChangePhoneDialog = false },
             title = { Text("Change Phone Number", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Your account and chats stay the same. The new number must " +
+                            "receive an SMS code - typing a number alone changes nothing.",
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        "Current: ${currentUser.phoneNumber}",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     RabtaOutlinedNumberField(
                         state = newPhoneState,
                         allowSpaceAndDash = true,
                         allowPlus = true,
                         maxLength = 20,
-                        label = { Text("New International Number") },
+                        label = { Text("New number with country code") },
                         modifier = Modifier.fillMaxWidth().testTag("change_phone_input")
                     )
+                    if (codeSent) {
+                        RabtaOutlinedNumberField(
+                            state = otpState,
+                            allowSpaceAndDash = false,
+                            allowPlus = false,
+                            maxLength = 6,
+                            maskDigits = true,
+                            label = { Text("6-digit SMS code") },
+                            modifier = Modifier.fillMaxWidth().testTag("change_phone_otp_input")
+                        )
+                    }
+                    phoneInfo?.let {
+                        Text(it, fontSize = 12.sp, color = RabtaGreenPrimary)
+                    }
                     phoneError?.let { err ->
                         Text(err, fontSize = 12.sp, color = RabtaCallRed)
                     }
@@ -315,18 +450,49 @@ fun AccountSecurityScreen(viewModel: RabtaViewModel) {
             },
             confirmButton = {
                 Button(
+                    enabled = !busy,
                     onClick = {
-                        if (viewModel.repository.changePhoneNumber(newPhone.trim())) {
-                            Toast.makeText(context, "Phone number updated", Toast.LENGTH_SHORT).show()
-                            showChangePhoneDialog = false
+                        busy = true
+                        phoneError = null
+                        if (!codeSent) {
+                            viewModel.startChangePhoneNumber(
+                                activity = context.findActivity(),
+                                rawNewNumber = newPhoneState.text.toString()
+                            ) { ok, message ->
+                                busy = false
+                                if (ok) {
+                                    codeSent = true
+                                    phoneInfo = message
+                                } else {
+                                    phoneError = message
+                                }
+                            }
                         } else {
-                            phoneError = "Enter a valid phone number (at least 7 digits)."
+                            viewModel.verifyChangePhoneNumberOtp(
+                                smsCode = otpState.text.toString()
+                            ) { ok, message ->
+                                busy = false
+                                if (ok) {
+                                    Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                                    showChangePhoneDialog = false
+                                } else {
+                                    phoneError = message
+                                    if (message.contains("Request a new SMS code")) {
+                                        codeSent = false
+                                    }
+                                }
+                            }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = RabtaGreenPrimary)
-                ) { Text("Update") }
+                ) { Text(if (codeSent) "Verify & Change" else "Send SMS Code") }
             },
-            dismissButton = { TextButton(onClick = { showChangePhoneDialog = false }) { Text("Cancel") } }
+            dismissButton = {
+                TextButton(
+                    enabled = !busy,
+                    onClick = { showChangePhoneDialog = false }
+                ) { Text("Cancel") }
+            }
         )
     }
 
@@ -363,7 +529,7 @@ fun AccountSecurityScreen(viewModel: RabtaViewModel) {
             title = { Text("Delete Account?", fontWeight = FontWeight.Bold, color = RabtaCallRed) },
             text = {
                 Text(
-                    "This permanently deletes your cloud Firestore profile, hashed discovery record, Firebase Auth user (when recently signed in), local SQLite chats, contacts, and cryptographic keys."
+                    "This permanently deletes your cloud profile and directory entry, your sent cloud messages and chat threads, your cloud statuses, your published key, pending notifications and your login account, plus everything on this phone: chats, contacts, PIN, keys and local backup. Messages other people sent you may remain in their chats. This cannot be undone."
                 )
             },
             confirmButton = {
@@ -435,21 +601,6 @@ fun PrivacySettingsScreen(viewModel: RabtaViewModel) {
                             )
                         }
                         HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
-                        Text("Last Seen Visibility: ${prefs.lastSeenVisibility.label}", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.padding(top = 6.dp)
-                        ) {
-                            VisibilityScope.values().forEach { scope ->
-                                FilterChip(
-                                    selected = prefs.lastSeenVisibility == scope,
-                                    onClick = { viewModel.repository.setLastSeenVisibility(scope) },
-                                    label = { Text(scope.label, fontSize = 11.sp) }
-                                )
-                            }
-                        }
-                        HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
                         Text("Profile Photo Visibility: ${prefs.profilePhotoVisibility.label}", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -465,7 +616,12 @@ fun PrivacySettingsScreen(viewModel: RabtaViewModel) {
                             }
                         }
                         HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
-                        Text("Default Disappearing Messages Timer", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text("Disappearing Messages for New Chats", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text(
+                            "Applies to chats and groups you start from now. Existing chats keep their own timer.",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                         val timers = listOf(0L to "Off", 86400L to "24 Hours", 604800L to "7 Days")
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -495,28 +651,19 @@ fun PrivacySettingsScreen(viewModel: RabtaViewModel) {
                                 )
                             }
                         }
-                        HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Silence Unknown Callers", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                                Text("Mute calls from unsaved numbers (internet calls are not available yet)", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            Switch(
-                                checked = prefs.silenceUnknownCallers,
-                                onCheckedChange = { viewModel.repository.setSilenceUnknownCallers(it) },
-                                modifier = Modifier.testTag("switch_silence_unknown_callers")
-                            )
-                        }
                     }
                 }
             }
 
             item {
-                Text("Blocked Contacts Manager", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = RabtaGreenPrimary)
+                Column {
+                    Text("Blocked Contacts", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = RabtaGreenPrimary)
+                    Text(
+                        "Blocked people cannot message you here: their messages and notifications are stopped on this phone. They are not told.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
 
             items(contacts, key = { it.id }) { contact ->
@@ -610,21 +757,6 @@ fun StorageSettingsScreen(viewModel: RabtaViewModel) {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Media Visibility", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                            Text("Show newly downloaded media in gallery", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        Switch(
-                            checked = prefs.mediaVisibilityEnabled,
-                            onCheckedChange = { viewModel.repository.setMediaVisibility(it) }
-                        )
-                    }
-                    HorizontalDivider()
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
                             Text("Auto Offline SIM / SMS Fallback", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                             Text("Automatically switch to Simple SIM Call or Direct SMS when offline", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
@@ -663,7 +795,12 @@ fun StorageSettingsScreen(viewModel: RabtaViewModel) {
                         }
                     }
                     HorizontalDivider()
-                    Text("Encrypted SQLite Database Size: ${maxOf(1L, dbBytes / 1024L)} KB", fontSize = 14.sp)
+                    Text("Local Database Size: ${maxOf(1L, dbBytes / 1024L)} KB", fontSize = 14.sp)
+                    Text(
+                        "Chats on this phone are in a plain local database (not encrypted), protected by Android app storage and your phone lock/PIN.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     Text("Temporary App & PDF Cache: ${cacheBytes / 1024L} KB", fontSize = 14.sp)
                     Button(
                         onClick = {
@@ -735,9 +872,6 @@ fun StorageSettingsScreen(viewModel: RabtaViewModel) {
 @Composable
 fun LinkedDevicesScreen(viewModel: RabtaViewModel) {
     BackHandler { viewModel.navigateTo(Screen.MAIN) }
-    val devices by viewModel.repository.linkedDevices.collectAsState()
-    var showLinkDialog by remember { mutableStateOf(false) }
-
     Scaffold(
         topBar = {
             TopAppBar(
@@ -756,67 +890,44 @@ fun LinkedDevicesScreen(viewModel: RabtaViewModel) {
                 .padding(padding),
             contentAlignment = Alignment.TopCenter
         ) {
-        LazyColumn(
-            modifier = Modifier
-                .widthIn(max = 760.dp)
-                .fillMaxHeight()
-                .navigationBarsPadding(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            item {
-                Button(
-                    onClick = { showLinkDialog = true },
-                    colors = ButtonDefaults.buttonColors(containerColor = RabtaGreenPrimary),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Default.QrCodeScanner, contentDescription = null)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Link a Device")
-                }
-            }
-
-            items(devices, key = { it.id }) { dev ->
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 760.dp)
+                    .fillMaxHeight()
+                    .navigationBarsPadding()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 Card(shape = RoundedCornerShape(14.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Outlined.LaptopMac, contentDescription = null, tint = RabtaGreenPrimary)
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(dev.deviceName, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                            Text("${dev.platform} • ${dev.lastActive}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Outlined.PhoneAndroid,
+                                contentDescription = null,
+                                tint = RabtaGreenPrimary
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                "This phone only",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
+                            )
                         }
-                        TextButton(onClick = { viewModel.repository.logoutLinkedDevice(dev.id) }) {
-                            Text("Log out", color = RabtaCallRed)
-                        }
+                        Text(
+                            "Linking other devices (computer, tablet or a second phone) " +
+                                "is coming soon - it is not available yet, and no device " +
+                                "is linked to your account right now. Your chats work " +
+                                "only on this phone.",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
         }
-        }
-    }
-
-    if (showLinkDialog) {
-        var name by remember { mutableStateOf("Rabta Web Session") }
-        AlertDialog(
-            onDismissRequest = { showLinkDialog = false },
-            title = { Text("Link New Device", fontWeight = FontWeight.Bold) },
-            text = {
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Device Label") })
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        viewModel.repository.linkNewDevice(name.ifBlank { "Linked Device" }, "Linked Device")
-                        showLinkDialog = false
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = RabtaGreenPrimary)
-                ) { Text("Link Device") }
-            },
-            dismissButton = { TextButton(onClick = { showLinkDialog = false }) { Text("Cancel") } }
-        )
     }
 }
 

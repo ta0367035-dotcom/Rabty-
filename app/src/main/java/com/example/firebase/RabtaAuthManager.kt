@@ -39,6 +39,17 @@ tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
+sealed interface ChangeNumberOutcome {
+    data class CodeSent(
+        val verificationId: String,
+        val resendToken: PhoneAuthProvider.ForceResendingToken
+    ) : ChangeNumberOutcome
+
+    /** Firebase auto-verified the new number; credential is ready to apply. */
+    data class AutoCredential(val credential: PhoneAuthCredential) : ChangeNumberOutcome
+    data class Failed(val message: String) : ChangeNumberOutcome
+}
+
 sealed interface PhoneOtpSendOutcome {
     data class CodeSent(
         val verificationId: String,
@@ -71,7 +82,7 @@ object RabtaAuthManager {
             else -> {
                 var localDigits = trimmed.filter { it.isDigit() }.trimStart('0')
                 if (localDigits.isEmpty()) return null
-                // Prevent doubling dial code if user entered "966594058394" or "923001234567"
+                // Prevent doubling dial code if user entered "966501234567" or "923001234567"
                 if (localDigits.startsWith(dialDigits) && localDigits.length >= dialDigits.length + 7) {
                     localDigits = localDigits.removePrefix(dialDigits).trimStart('0')
                 }
@@ -259,6 +270,139 @@ object RabtaAuthManager {
                 "ERROR_SESSION_EXPIRED" -> "Verification code expired. Please tap Resend SMS Code."
                 "ERROR_TOO_MANY_REQUESTS" -> "Too many attempts. Please wait a moment before retrying."
                 else -> e.localizedMessage ?: "OTP verification failed. Please retry."
+            }
+            Result.failure(IllegalStateException(friendly, e))
+        }
+    }
+
+    /**
+     * Change-number step 1: sends an SMS OTP to the NEW number. Unlike
+     * login, auto-verification must NOT sign in as the new number; the
+     * credential is applied to the current account with
+     * [applyChangeNumberCredential], so the account (and its chats) stays
+     * the same and only its verified number changes.
+     */
+    fun sendChangeNumberOtp(
+        activity: Activity?,
+        newE164PhoneNumber: String,
+        auth: FirebaseAuth = Firebase.auth,
+        onOutcome: (ChangeNumberOutcome) -> Unit
+    ) {
+        if (auth.currentUser == null) {
+            onOutcome(ChangeNumberOutcome.Failed("Sign in first, then change your number."))
+            return
+        }
+        if (activity == null || activity.isFinishing || activity.isDestroyed) {
+            onOutcome(
+                ChangeNumberOutcome.Failed(
+                    "Unable to start SMS verification because the screen is not active. Please stay on this screen and try again."
+                )
+            )
+            return
+        }
+        val callbacks = object : PhoneAuthProvider.OnVerificationStateChangedCallbacks() {
+            override fun onVerificationCompleted(credential: PhoneAuthCredential) {
+                onOutcome(ChangeNumberOutcome.AutoCredential(credential))
+            }
+
+            override fun onVerificationFailed(e: FirebaseException) {
+                Log.e(TAG, "Change-number verification failed: ${e.message}", e)
+                val code = (e as? com.google.firebase.auth.FirebaseAuthException)?.errorCode.orEmpty()
+                val rawMsg = e.localizedMessage ?: "Unable to send SMS verification code."
+                val friendly = when {
+                    code == "ERROR_INVALID_PHONE_NUMBER" ->
+                        "Please check the new number's country code and format."
+                    code == "ERROR_TOO_MANY_REQUESTS" ->
+                        "Too many OTP requests. Please wait a moment and try again."
+                    code == "ERROR_BILLING_NOT_ENABLED" || rawMsg.contains("BILLING", ignoreCase = true) ->
+                        "SMS code sending is not switched on yet (paid SMS service not enabled), so the number cannot be changed right now. Your current number is unchanged."
+                    code == "ERROR_OPERATION_NOT_ALLOWED" || rawMsg.contains("region enabled", ignoreCase = true) ->
+                        "SMS code login is not switched on yet for this country, so the number cannot be changed right now."
+                    else -> rawMsg
+                }
+                onOutcome(ChangeNumberOutcome.Failed(friendly))
+            }
+
+            override fun onCodeSent(
+                verificationId: String,
+                token: PhoneAuthProvider.ForceResendingToken
+            ) {
+                onOutcome(ChangeNumberOutcome.CodeSent(verificationId, token))
+            }
+        }
+        val options = buildPhoneAuthOptions(
+            activity = activity,
+            e164PhoneNumber = newE164PhoneNumber,
+            auth = auth,
+            callbacks = callbacks
+        )
+        PhoneAuthProvider.verifyPhoneNumber(options)
+    }
+
+    /**
+     * Change-number step 2 (manual code): builds the credential from the
+     * SMS code and applies it to the signed-in account. Weak/well-known
+     * codes are refused exactly like login OTP.
+     */
+    suspend fun verifyChangeNumberOtp(
+        verificationId: String,
+        smsCode: String,
+        auth: FirebaseAuth = Firebase.auth
+    ): Result<String> {
+        val cleanCode = smsCode.filter { it.isDigit() }
+        if (verificationId.isBlank()) {
+            return Result.failure(IllegalStateException("Missing verification session. Please request a new SMS code."))
+        }
+        if (cleanCode.length != 6) {
+            return Result.failure(IllegalArgumentException("Please enter the 6-digit SMS verification code."))
+        }
+        val digits = cleanCode.map { it.digitToInt() }
+        val isWeakCode = digits.distinct().size == 1 ||
+            digits.zipWithNext().all { (a, b) -> b == a + 1 } ||
+            digits.zipWithNext().all { (a, b) -> b == a - 1 }
+        if (isWeakCode) {
+            return Result.failure(
+                IllegalArgumentException(
+                    "Wrong code. Please enter the code that arrived by SMS on the new number."
+                )
+            )
+        }
+        val credential = PhoneAuthProvider.getCredential(verificationId, cleanCode)
+        return applyChangeNumberCredential(credential, auth)
+    }
+
+    /** Applies a verified new-number credential to the current account. */
+    suspend fun applyChangeNumberCredential(
+        credential: PhoneAuthCredential,
+        auth: FirebaseAuth = Firebase.auth
+    ): Result<String> {
+        val user = auth.currentUser
+            ?: return Result.failure(IllegalStateException("Sign in first, then change your number."))
+        return try {
+            user.updatePhoneNumber(credential).await()
+            val newNumber = auth.currentUser?.phoneNumber.orEmpty()
+            if (newNumber.isBlank()) {
+                Result.failure(IllegalStateException("Number change did not complete. Please try again."))
+            } else {
+                Result.success(newNumber)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Change-number update failed", e)
+            val errCode = (e as? com.google.firebase.auth.FirebaseAuthException)?.errorCode.orEmpty()
+            val friendly = when (errCode) {
+                "ERROR_CREDENTIAL_ALREADY_IN_USE" ->
+                    "This number is already used by another Rabta account, so it cannot be moved here."
+                "ERROR_INVALID_VERIFICATION_CODE" ->
+                    "Invalid 6-digit SMS code. Please check the code and try again."
+                "ERROR_SESSION_EXPIRED" ->
+                    "Verification code expired. Please request a new SMS code."
+                "ERROR_REQUIRES_RECENT_LOGIN" ->
+                    "For safety, sign out, sign in again with your current number, then change the number."
+                "ERROR_TOO_MANY_REQUESTS" ->
+                    "Too many attempts. Please wait a moment before retrying."
+                else -> e.localizedMessage ?: "Number change failed. Your current number is unchanged."
             }
             Result.failure(IllegalStateException(friendly, e))
         }

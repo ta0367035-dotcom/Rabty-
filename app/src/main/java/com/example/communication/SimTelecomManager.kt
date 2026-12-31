@@ -16,9 +16,14 @@ import android.telecom.TelecomManager
 import android.telephony.SmsManager
 import android.telephony.SubscriptionInfo
 import android.telephony.SubscriptionManager
+import android.os.Handler
+import android.os.Looper
 import androidx.core.content.ContextCompat
 import com.example.model.SimSlotInfo
 import com.example.model.SmsDeliveryState
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 data class SimDetectionResult(
     val hasPhoneStatePermission: Boolean,
@@ -31,7 +36,29 @@ data class SimDetectionResult(
  * native cellular calling via TelecomManager / Dialer Intent,
  * and offline Direct SMS via SmsManager with SENT/DELIVERED tracking.
  */
+/**
+ * Result of starting a cellular call. [startedDirectly] is true only when
+ * Rabta itself placed the call (CALL_PHONE granted, ACTION_CALL). When it
+ * is false the system dialer was merely opened with the number filled in:
+ * the user may cancel there, so NO call-history entry must be written for
+ * it. Callers that log history must use initiateCellularCallDetailed and
+ * log only when startedDirectly is true.
+ */
+data class CellularCallResult(
+    val startedDirectly: Boolean,
+    val message: String
+)
+
 object SimTelecomManager {
+
+    private val smsRequestCounter = AtomicInteger(0)
+
+    /** SMS sends currently in flight, keyed by number+body+SIM, so a
+     *  double-tap (or a recomposed button) cannot send/log the same SMS
+     *  twice. Entries clear when the send finishes or times out. */
+    private val smsInFlight = ConcurrentHashMap.newKeySet<String>()
+
+    private const val SMS_RECEIVER_TIMEOUT_MS = 5 * 60 * 1000L
 
     @SuppressLint("MissingPermission")
     fun detectActiveSims(context: Context): SimDetectionResult {
@@ -105,12 +132,20 @@ object SimTelecomManager {
      * Initiates a cellular call using TelecomManager PhoneAccountHandle when available and CALL_PHONE granted,
      * otherwise gracefully opens the system Dialer with the target number and SIM slot hint.
      */
-    @SuppressLint("MissingPermission")
     fun initiateCellularCall(
         context: Context,
         phoneNumber: String,
         selectedSim: SimSlotInfo?
-    ): Result<String> {
+    ): Result<String> =
+        initiateCellularCallDetailed(context, phoneNumber, selectedSim)
+            .map { it.message }
+
+    @SuppressLint("MissingPermission")
+    fun initiateCellularCallDetailed(
+        context: Context,
+        phoneNumber: String,
+        selectedSim: SimSlotInfo?
+    ): Result<CellularCallResult> {
         val cleanPhone = phoneNumber.replace(" ", "").trim()
         if (cleanPhone.isEmpty()) {
             return Result.failure(IllegalArgumentException("Valid phone number is required."))
@@ -137,7 +172,12 @@ object SimTelecomManager {
                         val accounts: List<PhoneAccountHandle> = runCatching {
                             telecom?.callCapablePhoneAccounts ?: emptyList()
                         }.getOrDefault(emptyList())
-                        val matchedAccount = accounts.getOrNull(selectedSim.slotIndex)
+                        // Prefer the account whose id carries this
+                        // subscription id; slot order is only a fallback
+                        // (it is a guess and cannot guarantee the SIM).
+                        val matchedAccount = accounts.firstOrNull {
+                            it.id.contains(selectedSim.subscriptionId.toString())
+                        } ?: accounts.getOrNull(selectedSim.slotIndex)
                         if (matchedAccount != null) {
                             putExtra(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, matchedAccount)
                         }
@@ -147,8 +187,11 @@ object SimTelecomManager {
             context.startActivity(callIntent)
             val simLabel = selectedSim?.label ?: "System Default SIM"
             Result.success(
-                if (hasCallPhone) "Dialing $cleanPhone via $simLabel"
-                else "Opened system dialer for $cleanPhone ($simLabel)"
+                CellularCallResult(
+                    startedDirectly = hasCallPhone,
+                    message = if (hasCallPhone) "Dialing $cleanPhone via $simLabel"
+                    else "Opened system dialer for $cleanPhone ($simLabel)"
+                )
             )
         } catch (e: Exception) {
             Result.failure(e)
@@ -187,9 +230,20 @@ object SimTelecomManager {
             return
         }
 
+        // Duplicate guard: the same SMS (number + body + SIM) already in
+        // flight is not sent again. This stops double-tap duplicates,
+        // which cost money and used to log the message twice in chat.
+        val inFlightKey = "$cleanPhone|${selectedSim?.subscriptionId ?: -1}|${messageBody.trim()}"
+        if (!smsInFlight.add(inFlightKey)) {
+            onStatusUpdate(SmsDeliveryState.SENDING, "This SMS is already being sent.")
+            return
+        }
+
         onStatusUpdate(SmsDeliveryState.SENDING, "Dispatching SMS via mobile network...")
 
-        val requestId = (System.currentTimeMillis() and 0x7FFFFFFF).toInt()
+        // Unique per send (millisecond ids collided on fast double sends).
+        val requestId = smsRequestCounter.incrementAndGet() * 2 +
+            (System.nanoTime() and 0x3FFFFFFF).toInt()
         val sentAction = "com.example.RABTA_SMS_SENT_$requestId"
         val deliveredAction = "com.example.RABTA_SMS_DELIVERED_$requestId"
 
@@ -208,22 +262,54 @@ object SimTelecomManager {
         )
 
         val appContext = context.applicationContext
-        val receiver = object : BroadcastReceiver() {
+        // Multipart SMS fires one callback per part; forward SENT and
+        // DELIVERED at most once each so callers never log duplicates.
+        val sentReported = AtomicBoolean(false)
+        val deliveredReported = AtomicBoolean(false)
+        val finished = AtomicBoolean(false)
+        val timeoutHandler = Handler(Looper.getMainLooper())
+        lateinit var receiver: BroadcastReceiver
+        fun finish() {
+            if (finished.compareAndSet(false, true)) {
+                timeoutHandler.removeCallbacksAndMessages(null)
+                smsInFlight.remove(inFlightKey)
+                runCatching { appContext.unregisterReceiver(receiver) }
+            }
+        }
+        receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 when (intent?.action) {
                     sentAction -> {
+                        if (!sentReported.compareAndSet(false, true)) return
                         when (resultCode) {
-                            Activity.RESULT_OK -> onStatusUpdate(SmsDeliveryState.SENT, "SMS sent via carrier network.")
-                            SmsManager.RESULT_ERROR_NO_SERVICE -> onStatusUpdate(SmsDeliveryState.FAILED, "No mobile carrier service.")
-                            SmsManager.RESULT_ERROR_RADIO_OFF -> onStatusUpdate(SmsDeliveryState.FAILED, "Cellular radio is turned off.")
-                            else -> onStatusUpdate(SmsDeliveryState.FAILED, "SMS failed (code $resultCode).")
+                            Activity.RESULT_OK -> {
+                                // Send is done; allow the same text to be
+                                // sent again later. The receiver stays
+                                // registered for the delivery report.
+                                smsInFlight.remove(inFlightKey)
+                                onStatusUpdate(SmsDeliveryState.SENT, "SMS sent via carrier network.")
+                            }
+                            SmsManager.RESULT_ERROR_NO_SERVICE -> {
+                                onStatusUpdate(SmsDeliveryState.FAILED, "No mobile carrier service.")
+                                finish()
+                            }
+                            SmsManager.RESULT_ERROR_RADIO_OFF -> {
+                                onStatusUpdate(SmsDeliveryState.FAILED, "Cellular radio is turned off.")
+                                finish()
+                            }
+                            else -> {
+                                onStatusUpdate(SmsDeliveryState.FAILED, "SMS failed (code $resultCode).")
+                                finish()
+                            }
                         }
                     }
                     deliveredAction -> {
-                        if (resultCode == Activity.RESULT_OK) {
+                        if (resultCode == Activity.RESULT_OK &&
+                            deliveredReported.compareAndSet(false, true)
+                        ) {
                             onStatusUpdate(SmsDeliveryState.DELIVERED, "SMS delivered to recipient device.")
                         }
-                        runCatching { appContext.unregisterReceiver(this) }
+                        finish()
                     }
                 }
             }
@@ -234,6 +320,9 @@ object SimTelecomManager {
             addAction(deliveredAction)
         }
         ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        // A delivery report may never arrive; without this the receiver
+        // (and the in-flight entry) would leak for the life of the process.
+        timeoutHandler.postDelayed({ finish() }, SMS_RECEIVER_TIMEOUT_MS)
 
         try {
             val smsManager: SmsManager = resolveSmsManager(context, selectedSim?.subscriptionId)
@@ -246,7 +335,7 @@ object SimTelecomManager {
                 smsManager.sendTextMessage(cleanPhone, null, messageBody, sentIntent, deliveredIntent)
             }
         } catch (e: Exception) {
-            runCatching { appContext.unregisterReceiver(receiver) }
+            finish()
             onStatusUpdate(SmsDeliveryState.FAILED, "Carrier SMS error: ${e.message}")
         }
     }

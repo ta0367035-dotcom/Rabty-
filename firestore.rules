@@ -33,6 +33,28 @@ service cloud.firestore {
              get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true;
     }
 
+    // Admin suspend/reject enforcement: accountStatus is written only by an
+    // admin (see users update below). A SUSPENDED or REJECTED account is
+    // blocked server-side from chats, messages, groups, statuses, the
+    // directory, public keys and push jobs - suspending is no longer just a
+    // label in the admin panel. A missing profile document (brand-new user
+    // who has not created users/{uid} yet) or a missing accountStatus field
+    // (normal user, never touched by an admin) counts as active.
+    function accountStatusOf(uid) {
+      return exists(/databases/$(database)/documents/users/$(uid))
+        ? get(/databases/$(database)/documents/users/$(uid)).data.get('accountStatus', 'APPROVED')
+        : 'APPROVED';
+    }
+
+    function isActiveAccount() {
+      return isSignedIn() &&
+             !(accountStatusOf(request.auth.uid) in ['SUSPENDED', 'REJECTED']);
+    }
+
+    function isActiveAccountUid(uid) {
+      return !(accountStatusOf(uid) in ['SUSPENDED', 'REJECTED']);
+    }
+
     function isValidUserProfile(data) {
       return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
              data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
@@ -85,20 +107,34 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        (
                          (request.auth.uid == userId &&
-                          incoming().diff(existing()).affectedKeys().hasOnly([
-                            'displayName', 'phoneNumber', 'countryCode',
-                            'email', 'photoUri', 'statusBio', 'fcmToken',
-                            'profilePhotoVisibility', 'lastSeenVisibility', 'statusPrivacyScope',
-                            'onboardingCompleted', 'backupConfigured', 'updatedAt'
-                          ])) ||
-                         // Admin may change only the account status, nothing else.
-                         (isAdmin() &&
+                          (
+                            // Normal owner edits require an active (not
+                            // suspended/rejected) account.
+                            (isActiveAccount() &&
+                             incoming().diff(existing()).affectedKeys().hasOnly([
+                               'displayName', 'phoneNumber', 'countryCode',
+                               'email', 'photoUri', 'statusBio', 'fcmToken',
+                               'profilePhotoVisibility', 'lastSeenVisibility', 'statusPrivacyScope',
+                               'onboardingCompleted', 'backupConfigured', 'updatedAt'
+                             ])) ||
+                            // A suspended user may only clear their push
+                            // token so notifications stop; nothing else.
+                            (incoming().diff(existing()).affectedKeys().hasOnly([
+                               'fcmToken', 'updatedAt'
+                             ]) &&
+                             incoming().get('fcmToken', '') == '')
+                          )) ||
+                         // Admin may change only the account status, nothing
+                         // else. A suspended admin loses this power too.
+                         (isAdmin() && isActiveAccount() &&
                           incoming().diff(existing()).affectedKeys().hasOnly([
                             'accountStatus', 'updatedAt'
                           ]))
                        );
 
-      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      // A suspended user must not delete+recreate their profile to wipe
+      // the admin-written accountStatus.
+      allow delete: if isActiveAccount() && isValidId(userId) && request.auth.uid == userId;
     }
 
     function isValidPhoneHash(hash) {
@@ -129,15 +165,33 @@ service cloud.firestore {
     // viewing app (the owner's contact list is never uploaded); a directory
     // lookup already requires knowing the person's phone number.
     match /rabta_directory/{phoneHash} {
-      allow get: if isSignedIn() && isValidPhoneHash(phoneHash);
+      allow get: if isActiveAccount() && isValidPhoneHash(phoneHash);
       allow list: if false;
-      allow create, update: if isSignedIn() &&
-                               isValidPhoneHash(phoneHash) &&
-                               isValidDirectoryEntry(incoming(), phoneHash) &&
-                               (!('profilePhotoVisibility' in incoming()) ||
-                                incoming().profilePhotoVisibility != 'NOBODY' ||
-                                !('photoUri' in incoming()) ||
-                                incoming().photoUri == '');
+      // Create: only for yourself (isValidDirectoryEntry already requires
+      // incoming().uid == request.auth.uid).
+      allow create: if isActiveAccount() &&
+                       isValidPhoneHash(phoneHash) &&
+                       isValidDirectoryEntry(incoming(), phoneHash) &&
+                       (!('profilePhotoVisibility' in incoming()) ||
+                        incoming().profilePhotoVisibility != 'NOBODY' ||
+                        !('photoUri' in incoming()) ||
+                        incoming().photoUri == '');
+      // Update: ONLY the owner of the existing entry may change it. This
+      // closes the directory hole where any signed-in user could overwrite
+      // another person's number-hash entry (name/photo/bio) with their own
+      // uid. Note: rules cannot compute SHA-256, so they cannot prove the
+      // hash matches the caller's verified phone number on first create;
+      // first-create squatting of an unclaimed hash remains possible and
+      // would need a server function to fully prevent.
+      allow update: if isActiveAccount() &&
+                       isValidPhoneHash(phoneHash) &&
+                       existing().uid == request.auth.uid &&
+                       incoming().uid == existing().uid &&
+                       isValidDirectoryEntry(incoming(), phoneHash) &&
+                       (!('profilePhotoVisibility' in incoming()) ||
+                        incoming().profilePhotoVisibility != 'NOBODY' ||
+                        !('photoUri' in incoming()) ||
+                        incoming().photoUri == '');
       allow delete: if isSignedIn() &&
                        isValidPhoneHash(phoneHash) &&
                        existing().uid == request.auth.uid;
@@ -217,14 +271,14 @@ service cloud.firestore {
 
     // Participant-scoped chat threads & synchronized messages
     match /chats/{chatId} {
-      allow get: if isSignedIn() &&
+      allow get: if isActiveAccount() &&
                     isValidId(chatId) &&
                     (resource == null || request.auth.uid in existing().participantUids);
 
-      allow list: if isSignedIn() &&
+      allow list: if isActiveAccount() &&
                      request.auth.uid in existing().participantUids;
 
-      allow create: if isSignedIn() &&
+      allow create: if isActiveAccount() &&
                        isValidId(chatId) &&
                        incoming().createdBy == request.auth.uid &&
                        request.auth.uid in incoming().participantUids &&
@@ -234,48 +288,70 @@ service cloud.firestore {
       // other members; any member may leave by removing only themselves.
       // Direct chats can never change participants, and a thread's type
       // can never change (so a direct chat cannot become a "group").
-      allow update: if isSignedIn() &&
+      // Creator leave: when the creator leaves a group that still has
+      // members, createdBy MUST transfer in the same update to one of the
+      // remaining participants, so the group is never left without an
+      // admin. Nobody else may change createdBy, and the creator may not
+      // hand it over while staying in the group.
+      allow update: if isActiveAccount() &&
                        isValidId(chatId) &&
                        request.auth.uid in existing().participantUids &&
                        isValidChatThread(incoming(), chatId) &&
                        incoming().chatId == existing().chatId &&
                        incoming().type == existing().type &&
-                       incoming().createdBy == existing().createdBy &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
                          'title', 'lastMessage', 'lastMessageTime', 'lastMessageEpoch',
-                         'disappearingSeconds', 'participantUids', 'participantNames', 'updatedAt'
+                         'disappearingSeconds', 'participantUids', 'participantNames',
+                         'createdBy', 'updatedAt'
                        ]) &&
                        (
-                         incoming().participantUids == existing().participantUids ||
+                         // No membership change: creator stays the same.
+                         (incoming().participantUids == existing().participantUids &&
+                          incoming().createdBy == existing().createdBy) ||
+                         // Creator adds/removes others and stays creator.
                          (existing().type == 'GROUP' &&
                           existing().createdBy == request.auth.uid &&
-                          request.auth.uid in incoming().participantUids) ||
+                          request.auth.uid in incoming().participantUids &&
+                          incoming().createdBy == existing().createdBy) ||
+                         // Non-creator member leaves; creator unchanged.
                          (existing().type == 'GROUP' &&
+                          existing().createdBy != request.auth.uid &&
                           !(request.auth.uid in incoming().participantUids) &&
                           incoming().participantUids.size() == existing().participantUids.size() - 1 &&
-                          existing().participantUids.hasAll(incoming().participantUids))
+                          existing().participantUids.hasAll(incoming().participantUids) &&
+                          incoming().createdBy == existing().createdBy) ||
+                         // Creator leaves: admin transfers to a remaining
+                         // member in the same write.
+                         (existing().type == 'GROUP' &&
+                          existing().createdBy == request.auth.uid &&
+                          !(request.auth.uid in incoming().participantUids) &&
+                          incoming().participantUids.size() == existing().participantUids.size() - 1 &&
+                          incoming().participantUids.size() >= 1 &&
+                          existing().participantUids.hasAll(incoming().participantUids) &&
+                          incoming().createdBy in incoming().participantUids &&
+                          incoming().createdBy != request.auth.uid)
                        );
 
-      allow delete: if isSignedIn() &&
+      allow delete: if isActiveAccount() &&
                        isValidId(chatId) &&
                        (existing().createdBy == request.auth.uid ||
                         (existing().participantUids.size() == 1 &&
                          request.auth.uid in existing().participantUids));
 
       match /messages/{messageId} {
-        allow get: if isSignedIn() &&
+        allow get: if isActiveAccount() &&
                       isValidId(chatId) &&
                       isValidId(messageId) &&
                       isChatMember(chatId) &&
                       (resource == null || request.auth.uid in existing().participantUids);
 
-        allow list: if isSignedIn() &&
+        allow list: if isActiveAccount() &&
                        isValidId(chatId) &&
                        request.auth.uid in existing().participantUids &&
                        isChatMember(chatId);
 
-        allow create: if isSignedIn() &&
+        allow create: if isActiveAccount() &&
                          isValidId(chatId) &&
                          isValidId(messageId) &&
                          isChatMember(chatId) &&
@@ -288,7 +364,7 @@ service cloud.firestore {
                           incoming().content.size() == 0) &&
                          isValidChatMessage(incoming(), chatId, messageId);
 
-        allow update: if isSignedIn() &&
+        allow update: if isActiveAccount() &&
                          isValidId(chatId) &&
                          isValidId(messageId) &&
                          isChatMember(chatId) &&
@@ -329,7 +405,7 @@ service cloud.firestore {
     match /public_keys/{userId} {
       allow get: if isSignedIn() && isValidId(userId);
       allow list: if false;
-      allow create, update: if isSignedIn() &&
+      allow create, update: if isActiveAccount() &&
                                isValidId(userId) &&
                                request.auth.uid == userId &&
                                incoming().keys().hasAll([
@@ -356,7 +432,7 @@ service cloud.firestore {
     // Jobs carry no message content.
     match /push_jobs/{jobId} {
       allow get, list, update, delete: if false;
-      allow create: if isSignedIn() &&
+      allow create: if isActiveAccount() &&
                        isValidId(jobId) &&
                        incoming().keys().hasAll([
                          'senderId', 'recipientUid', 'chatId', 'senderName',
@@ -383,7 +459,9 @@ service cloud.firestore {
                        incoming().updatedAt <= request.time &&
                        exists(/databases/$(database)/documents/chats/$(incoming().chatId)) &&
                        request.auth.uid in get(/databases/$(database)/documents/chats/$(incoming().chatId)).data.participantUids &&
-                       incoming().recipientUid in get(/databases/$(database)/documents/chats/$(incoming().chatId)).data.participantUids;
+                       incoming().recipientUid in get(/databases/$(database)/documents/chats/$(incoming().chatId)).data.participantUids &&
+                       // No push jobs for a suspended/rejected recipient.
+                       isActiveAccountUid(incoming().recipientUid);
     }
 
     // 24-hour status updates: explicit audience + EVERYONE visibility,
@@ -419,22 +497,22 @@ service cloud.firestore {
     }
 
     match /statuses/{statusId} {
-      allow get: if isSignedIn() && isValidId(statusId) &&
+      allow get: if isActiveAccount() && isValidId(statusId) &&
                     (resource == null ||
                      request.auth.uid in existing().audienceUids ||
                      existing().visibility == 'EVERYONE');
 
-      allow list: if isSignedIn() &&
+      allow list: if isActiveAccount() &&
                      (request.auth.uid in existing().audienceUids ||
                       existing().visibility == 'EVERYONE');
 
-      allow create: if isSignedIn() && isValidId(statusId) &&
+      allow create: if isActiveAccount() && isValidId(statusId) &&
                        incoming().ownerUid == request.auth.uid &&
                        request.auth.uid in incoming().audienceUids &&
                        incoming().viewerUids.size() == 0 &&
                        isValidStatus(incoming(), statusId);
 
-      allow update: if isSignedIn() && isValidId(statusId) &&
+      allow update: if isActiveAccount() && isValidId(statusId) &&
                        isValidStatus(incoming(), statusId) &&
                        incoming().statusId == existing().statusId &&
                        incoming().ownerUid == existing().ownerUid &&
@@ -478,13 +556,13 @@ service cloud.firestore {
       allow get: if isSignedIn() && isValidId(adminUid) &&
                     (request.auth.uid == adminUid || isAdmin());
       allow list: if isAdmin();
-      allow create: if isAdmin() && isValidId(adminUid) &&
+      allow create: if isAdmin() && isActiveAccount() && isValidId(adminUid) &&
                        isValidAdminDoc(incoming(), adminUid);
-      allow update: if isAdmin() && isValidId(adminUid) &&
+      allow update: if isAdmin() && isActiveAccount() && isValidId(adminUid) &&
                        isValidAdminDoc(incoming(), adminUid) &&
                        incoming().uid == existing().uid &&
                        incoming().createdAt == existing().createdAt;
-      allow delete: if isAdmin() && isValidId(adminUid);
+      allow delete: if isAdmin() && isActiveAccount() && isValidId(adminUid);
     }
 
     // Append-only admin audit trail: admins write their own actions,
@@ -501,7 +579,7 @@ service cloud.firestore {
 
     match /admin_audit_logs/{logId} {
       allow get, list: if isAdmin();
-      allow create: if isAdmin() && isValidId(logId) && isValidAuditLog(incoming());
+      allow create: if isAdmin() && isActiveAccount() && isValidId(logId) && isValidAuditLog(incoming());
       allow update, delete: if false;
     }
 

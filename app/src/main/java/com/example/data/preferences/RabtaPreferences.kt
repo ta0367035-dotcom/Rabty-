@@ -5,7 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.localization.AppLanguage
-import com.example.security.CryptoPrimitives
+import com.example.security.PinHasher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -31,6 +31,14 @@ data class RabtaUserPreferences(
     val securityNotificationsEnabled: Boolean = true,
     val twoStepEnabled: Boolean = false,
     val twoStepPinHash: String = "",
+    // Salt for the PBKDF2 PIN hash; blank only for legacy unsalted hashes.
+    val twoStepPinSalt: String = "",
+    val pinFailedAttempts: Int = 0,
+    val pinLockoutUntilEpoch: Long = 0L,
+    // Blocked senders, by Firebase uid and by normalized phone number.
+    // Incoming messages/notifications from these are dropped on this phone.
+    val blockedUidsCsv: String = "",
+    val blockedPhonesCsv: String = "",
     val mediaVisibilityEnabled: Boolean = true,
     val notifyMessages: Boolean = true,
     val notifyGroups: Boolean = true,
@@ -72,6 +80,11 @@ class RabtaPreferencesManager(private val context: Context) {
         val SECURITY_NOTIFICATIONS = booleanPreferencesKey("security_notifications")
         val TWO_STEP_ENABLED = booleanPreferencesKey("two_step_enabled")
         val TWO_STEP_PIN_HASH = stringPreferencesKey("two_step_pin_hash")
+        val TWO_STEP_PIN_SALT = stringPreferencesKey("two_step_pin_salt")
+        val PIN_FAILED_ATTEMPTS = intPreferencesKey("pin_failed_attempts")
+        val PIN_LOCKOUT_UNTIL = longPreferencesKey("pin_lockout_until_epoch")
+        val BLOCKED_UIDS = stringPreferencesKey("blocked_uids_csv")
+        val BLOCKED_PHONES = stringPreferencesKey("blocked_phones_csv")
         val MEDIA_VISIBILITY = booleanPreferencesKey("media_visibility")
         val NOTIFY_MESSAGES = booleanPreferencesKey("notify_messages")
         val NOTIFY_GROUPS = booleanPreferencesKey("notify_groups")
@@ -130,6 +143,11 @@ class RabtaPreferencesManager(private val context: Context) {
             securityNotificationsEnabled = prefs[Keys.SECURITY_NOTIFICATIONS] ?: true,
             twoStepEnabled = prefs[Keys.TWO_STEP_ENABLED] ?: false,
             twoStepPinHash = prefs[Keys.TWO_STEP_PIN_HASH] ?: "",
+            twoStepPinSalt = prefs[Keys.TWO_STEP_PIN_SALT] ?: "",
+            pinFailedAttempts = prefs[Keys.PIN_FAILED_ATTEMPTS] ?: 0,
+            pinLockoutUntilEpoch = prefs[Keys.PIN_LOCKOUT_UNTIL] ?: 0L,
+            blockedUidsCsv = prefs[Keys.BLOCKED_UIDS] ?: "",
+            blockedPhonesCsv = prefs[Keys.BLOCKED_PHONES] ?: "",
             mediaVisibilityEnabled = prefs[Keys.MEDIA_VISIBILITY] ?: true,
             notifyMessages = prefs[Keys.NOTIFY_MESSAGES] ?: true,
             notifyGroups = prefs[Keys.NOTIFY_GROUPS] ?: true,
@@ -190,15 +208,39 @@ class RabtaPreferencesManager(private val context: Context) {
     }
 
     suspend fun setTwoStepPin(enabled: Boolean, pin: String) {
-        val hash = if (enabled && pin.isNotBlank()) {
-            android.util.Base64.encodeToString(
-                CryptoPrimitives.sha256("RABTA_2SV:$pin".toByteArray(Charsets.UTF_8)),
-                android.util.Base64.NO_WRAP
-            )
-        } else ""
+        val salted = if (enabled && pin.isNotBlank()) PinHasher.hashNewPin(pin.trim()) else null
         context.rabtaDataStore.edit {
             it[Keys.TWO_STEP_ENABLED] = enabled
-            it[Keys.TWO_STEP_PIN_HASH] = hash
+            it[Keys.TWO_STEP_PIN_HASH] = salted?.hashBase64 ?: ""
+            it[Keys.TWO_STEP_PIN_SALT] = salted?.saltBase64 ?: ""
+            it[Keys.PIN_FAILED_ATTEMPTS] = 0
+            it[Keys.PIN_LOCKOUT_UNTIL] = 0L
+        }
+    }
+
+    /** Stores an already-computed salted PIN hash (single source of truth). */
+    suspend fun setTwoStepPinHash(enabled: Boolean, hashBase64: String, saltBase64: String) {
+        context.rabtaDataStore.edit {
+            it[Keys.TWO_STEP_ENABLED] = enabled
+            it[Keys.TWO_STEP_PIN_HASH] = hashBase64
+            it[Keys.TWO_STEP_PIN_SALT] = saltBase64
+            it[Keys.PIN_FAILED_ATTEMPTS] = 0
+            it[Keys.PIN_LOCKOUT_UNTIL] = 0L
+        }
+    }
+
+    /** Persists PIN attempt/lockout state so restarting the app cannot reset it. */
+    suspend fun setPinAttemptState(failedAttempts: Int, lockoutUntilEpoch: Long) {
+        context.rabtaDataStore.edit {
+            it[Keys.PIN_FAILED_ATTEMPTS] = failedAttempts
+            it[Keys.PIN_LOCKOUT_UNTIL] = lockoutUntilEpoch
+        }
+    }
+
+    suspend fun setBlockedSets(uidsCsv: String, phonesCsv: String) {
+        context.rabtaDataStore.edit {
+            it[Keys.BLOCKED_UIDS] = uidsCsv
+            it[Keys.BLOCKED_PHONES] = phonesCsv
         }
     }
 
@@ -293,6 +335,11 @@ class RabtaPreferencesManager(private val context: Context) {
         }
     }
 
+    /**
+     * Removes every account-bound value: profile, backup email, PIN hash and
+     * salt, attempt/lockout state, blocked lists and contact-sync state.
+     * Only device preferences (language, theme, notification toggles) stay.
+     */
     suspend fun clearAllAccountPreferences() {
         context.rabtaDataStore.edit { prefs ->
             prefs.remove(Keys.USER_NAME)
@@ -301,10 +348,18 @@ class RabtaPreferencesManager(private val context: Context) {
             prefs.remove(Keys.USER_BIO)
             prefs.remove(Keys.USER_PHOTO_URI)
             prefs.remove(Keys.BACKUP_EMAIL)
+            prefs.remove(Keys.BACKUP_EMAIL_VERIFIED)
             prefs.remove(Keys.LAST_BACKUP)
             prefs.remove(Keys.TWO_STEP_PIN_HASH)
+            prefs.remove(Keys.TWO_STEP_PIN_SALT)
+            prefs.remove(Keys.PIN_FAILED_ATTEMPTS)
+            prefs.remove(Keys.PIN_LOCKOUT_UNTIL)
+            prefs.remove(Keys.BLOCKED_UIDS)
+            prefs.remove(Keys.BLOCKED_PHONES)
             prefs.remove(Keys.LAST_CONTACT_SYNC_EPOCH)
             prefs.remove(Keys.LAST_CONTACT_SYNC_SUMMARY)
+            prefs.remove(Keys.TERMS_VERSION)
+            prefs.remove(Keys.TERMS_EPOCH)
             prefs[Keys.TWO_STEP_ENABLED] = false
             prefs[Keys.APP_LOCK_ENABLED] = false
             prefs[Keys.ONBOARDING_COMPLETED] = false

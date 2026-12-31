@@ -120,8 +120,8 @@ class RabtaWhatsAppAndSimUpgradeTest {
         assertTrue(repo.verifyTwoStepPin("246810"))
         assertFalse(repo.verifyTwoStepPin("000000"))
 
-        assertFalse(repo.changePhoneNumber("12"))
-        assertTrue(repo.changePhoneNumber("+923001234567"))
+        assertFalse(repo.applyVerifiedPhoneNumberLocally("12"))
+        assertTrue(repo.applyVerifiedPhoneNumberLocally("+923001234567"))
         assertTrue(repo.currentUser.value.phoneNumber.contains("3001234567"))
 
         val keys = listOf(

@@ -1,0 +1,14 @@
+Rabta v5.0.3 (50003) in-app Update section
+- About screen: App Update card, Check Now, naya version mile to Update button,
+  download progress, install over old app (purani app mat hatayein).
+- AppUpdateManager: version.json GitHub raw se, APK GitHub Release Rabta.apk se,
+  PK/size check, unknown-sources ijazat screen, FileProvider installer.
+- REQUEST_INSTALL_PACKAGES + cache/updates file path. Play Store par section
+  aur ye permission dono band karne hain.
+- version.json repo root mein live hai (50003/5.0.3).
+- Code GitHub Rabty- main par merge ho gaya PR #1, commit dfdca18.
+- Workflow files (.github) integration permission se push nahi huin (403),
+  browser se add karni hain: build-rabta.yml + fcm-push-worker.yml.
+- Permanent signing key bana kar hidden_files/rabta-signing mein rakhi,
+  GitHub secrets browser se set karne hain (values chat mein nahi).
+- AZ test 75/75 pass (code check, phone proof nahi).

@@ -13,6 +13,7 @@ import com.example.data.CountryList
 import com.example.data.RabtaAiService
 import com.example.data.RabtaRepository
 import com.example.data.backup.BackupOperationResult
+import com.example.firebase.ChangeNumberOutcome
 import com.example.firebase.FcmTokenRegistrar
 import com.example.firebase.PhoneOtpSendOutcome
 import com.example.firebase.RabtaAuthManager
@@ -415,6 +416,40 @@ class RabtaViewModel(application: Application) : AndroidViewModel(application) {
         return valid
     }
 
+    /**
+     * Unlock attempt for the app-lock overlay. Returns null on success, or
+     * a user-facing error (wrong PIN with attempts left, or lockout time).
+     */
+    fun unlockAppWithPinDetailed(pin: String): String? {
+        return when (val result = repository.verifyTwoStepPinDetailed(pin)) {
+            is RabtaRepository.PinVerifyResult.Success -> {
+                _isAppLocked.value = false
+                null
+            }
+            is RabtaRepository.PinVerifyResult.Wrong ->
+                "Incorrect PIN. ${result.attemptsLeftBeforeLockout} tries left before a wait."
+            is RabtaRepository.PinVerifyResult.LockedOut ->
+                "Too many wrong PINs. Wait ${result.remainingSeconds} seconds and try again."
+            is RabtaRepository.PinVerifyResult.NotSet -> {
+                _isAppLocked.value = false
+                null
+            }
+        }
+    }
+
+    /**
+     * Called from MainActivity.onStop: returning to Rabta from the
+     * background asks for the PIN again, not only on a fresh launch.
+     */
+    fun onAppBackgrounded() {
+        if (_currentFirebaseUser.value == null) return
+        if (!repository.onboardingCompleted.value) return
+        val prefs = repository.userPreferences.value
+        if (prefs.appLockEnabled && prefs.twoStepEnabled && prefs.twoStepPinHash.isNotBlank()) {
+            _isAppLocked.value = true
+        }
+    }
+
     fun acceptTermsAndContinue() {
         clearAuthError()
         _isAuthBusy.value = false
@@ -579,7 +614,7 @@ class RabtaViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 is PhoneOtpSendOutcome.AutoVerified -> {
                     viewModelScope.launch {
-                        handleFirebaseAuthSuccess(outcome.user)
+                        handleAutoVerifiedUser(outcome.user)
                     }
                 }
                 is PhoneOtpSendOutcome.Failed -> {
@@ -615,7 +650,7 @@ class RabtaViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 is PhoneOtpSendOutcome.AutoVerified -> {
                     viewModelScope.launch {
-                        handleFirebaseAuthSuccess(outcome.user)
+                        handleAutoVerifiedUser(outcome.user)
                     }
                 }
                 is PhoneOtpSendOutcome.Failed -> {
@@ -667,6 +702,28 @@ class RabtaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Auto-verified sign-in must belong to the number that was entered,
+     * exactly like the manual OTP path; otherwise the session is dropped
+     * and the app never opens on it.
+     */
+    private suspend fun handleAutoVerifiedUser(user: FirebaseUser) {
+        val expectedPhone = RabtaAuthManager.formatE164PhoneNumber(
+            regCountry.value.dialCode, regPhoneNumber.value
+        )
+        if (user.phoneNumber.isNullOrBlank() ||
+            (expectedPhone != null && user.phoneNumber != expectedPhone)
+        ) {
+            auth?.signOut()
+            _currentFirebaseUser.value = null
+            _authErrorMessage.value =
+                "Phone verification did not complete for this number. Please request a new SMS code."
+            return
+        }
+        otpFailedAttempts = 0
+        handleFirebaseAuthSuccess(user)
+    }
+
     private suspend fun handleFirebaseAuthSuccess(user: FirebaseUser) {
         _currentFirebaseUser.value = user
         clearAuthError()
@@ -699,6 +756,7 @@ class RabtaViewModel(application: Application) : AndroidViewModel(application) {
             )
             repository.setOnboardingCompleted(true)
             repository.startCloudChatSync(user.uid)
+            syncAppLockStateOnLaunch()
             _currentScreen.value = Screen.MAIN
         } else {
             hydrateRegistrationFields(
@@ -852,12 +910,34 @@ class RabtaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun signOutUser(credentialManager: CredentialManager) {
+    /**
+     * Sign out for real:
+     * 1. remove this phone's FCM token from the cloud profile (while still
+     *    signed in) so pushes stop coming here,
+     * 2. stop cloud sync and sign out of Firebase Auth,
+     * 3. invalidate the device FCM token itself,
+     * 4. cancel shown notifications.
+     * With [clearLocalData] the local chats/contacts/PIN/keys/backup on
+     * this phone are also wiped (the sign-out dialog offers this and
+     * warns that old messages may then not open again).
+     */
+    fun signOutUser(
+        credentialManager: CredentialManager,
+        clearLocalData: Boolean = false
+    ) {
         viewModelScope.launch {
             repository.stopCloudChatSync()
+            FcmTokenRegistrar.clearCloudToken(getApplication())
+            if (clearLocalData) {
+                repository.wipeLocalSensitiveData()
+            }
             RabtaAuthManager.signOut(credentialManager, viewModelScope) {
+                viewModelScope.launch { FcmTokenRegistrar.deleteDeviceToken() }
+                com.example.util.RabtaNotificationHelper
+                    .cancelAllNotifications(getApplication())
                 repository.setOnboardingCompleted(false)
                 _currentFirebaseUser.value = null
+                _isAppLocked.value = false
                 _verificationId.value = null
                 resendToken = null
                 regOtp.value = ""
@@ -867,17 +947,40 @@ class RabtaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Delete account for real, while still signed in:
+     * cloud chats/status/public key/push jobs, directory entry, cloud
+     * profile (incl. FCM token) and the Firebase Auth user are deleted,
+     * then everything local (database, PIN, keys, backup, cache) is
+     * wiped and the device FCM token invalidated. Any step that fails
+     * is named in the result message instead of a fake success.
+     */
     fun deleteUserAccount(
         credentialManager: CredentialManager,
         onResult: (String) -> Unit = {}
     ) {
+        val user = _currentFirebaseUser.value ?: auth?.currentUser
+        val uid = user?.uid.orEmpty()
         val phoneNumber = repository.currentUser.value.phoneNumber
+            .ifBlank { user?.phoneNumber.orEmpty() }
         viewModelScope.launch {
             repository.stopCloudChatSync()
-            val cloudResult = userProfileRepo?.deleteCloudAccount(phoneNumber) ?: Result.success(Unit)
-            repository.deleteAccountData()
+            val problems = mutableListOf<String>()
+            if (uid.isNotBlank()) {
+                repository.deleteOwnCloudChatAndStatusData(uid).onFailure { err ->
+                    problems += err.localizedMessage ?: "cloud chats/status"
+                }
+            }
+            val cloudResult = userProfileRepo?.deleteCloudAccount(phoneNumber)
+                ?: Result.success(Unit)
+            cloudResult.onFailure { err ->
+                problems += err.localizedMessage ?: "cloud profile"
+            }
+            repository.wipeLocalSensitiveData()
             RabtaAuthManager.signOut(credentialManager, viewModelScope) {
+                viewModelScope.launch { FcmTokenRegistrar.deleteDeviceToken() }
                 _currentFirebaseUser.value = null
+                _isAppLocked.value = false
                 _verificationId.value = null
                 resendToken = null
                 regPhoneNumber.value = ""
@@ -888,14 +991,135 @@ class RabtaViewModel(application: Application) : AndroidViewModel(application) {
                 clearAuthError()
                 _currentScreen.value = Screen.ONBOARDING
             }
-            val msg = cloudResult.fold(
-                onSuccess = { "Account, cloud profile, and local keys permanently deleted." },
-                onFailure = { err ->
-                    "Local account & keys wiped. Cloud auth note: ${err.localizedMessage ?: "Re-authenticate to complete cloud Auth deletion."}"
-                }
-            )
+            val msg = if (problems.isEmpty()) {
+                "Account deleted: cloud profile, chats, statuses, keys and local data wiped."
+            } else {
+                "Local data and keys wiped. Some cloud parts could not be deleted: " +
+                    problems.distinct().joinToString("; ") +
+                    ". Sign in again and retry Delete Account to finish."
+            }
             onResult(msg)
         }
+    }
+
+    // ---- Change phone number (OTP on the NEW number, server-applied) ----
+    private var changeNumberVerificationId: String? = null
+    private var changeNumberNewE164: String = ""
+    private var changeNumberFailedAttempts: Int = 0
+
+    /**
+     * Step 1: validate the new number and send it an SMS OTP. Nothing
+     * changes yet. [onResult] receives (codeSent, message).
+     */
+    fun startChangePhoneNumber(
+        activity: Activity?,
+        rawNewNumber: String,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        val firebaseAuth = auth
+        val currentNumber = firebaseAuth?.currentUser?.phoneNumber.orEmpty()
+        if (firebaseAuth?.currentUser == null) {
+            onResult(false, "Sign in first, then change your number.")
+            return
+        }
+        val e164 = RabtaAuthManager.formatE164PhoneNumber(
+            repository.currentUser.value.country.dialCode, rawNewNumber
+        )
+        if (e164 == null) {
+            onResult(false, "Enter a valid new mobile number with country code.")
+            return
+        }
+        if (e164 == currentNumber) {
+            onResult(false, "This is already your Rabta number.")
+            return
+        }
+        changeNumberNewE164 = e164
+        changeNumberVerificationId = null
+        changeNumberFailedAttempts = 0
+        RabtaAuthManager.sendChangeNumberOtp(
+            activity = activity,
+            newE164PhoneNumber = e164,
+            auth = firebaseAuth
+        ) { outcome ->
+            when (outcome) {
+                is ChangeNumberOutcome.CodeSent -> {
+                    changeNumberVerificationId = outcome.verificationId
+                    onResult(true, "SMS code sent to $e164. Enter it to finish.")
+                }
+                is ChangeNumberOutcome.AutoCredential -> {
+                    viewModelScope.launch {
+                        val result = RabtaAuthManager.applyChangeNumberCredential(
+                            outcome.credential, firebaseAuth
+                        )
+                        finishChangePhoneNumber(result, onResult)
+                    }
+                }
+                is ChangeNumberOutcome.Failed -> onResult(false, outcome.message)
+            }
+        }
+    }
+
+    /** Step 2: check the SMS code and apply the new number on the server. */
+    fun verifyChangePhoneNumberOtp(
+        smsCode: String,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        val firebaseAuth = auth
+        val vid = changeNumberVerificationId.orEmpty()
+        if (firebaseAuth?.currentUser == null || vid.isBlank()) {
+            onResult(false, "Request a new SMS code first.")
+            return
+        }
+        viewModelScope.launch {
+            val result = RabtaAuthManager.verifyChangeNumberOtp(vid, smsCode, firebaseAuth)
+            if (result.isFailure) {
+                changeNumberFailedAttempts++
+                if (changeNumberFailedAttempts >= 5) {
+                    changeNumberVerificationId = null
+                    onResult(
+                        false,
+                        "Too many wrong codes. Request a new SMS code and try again."
+                    )
+                    return@launch
+                }
+            }
+            finishChangePhoneNumber(result, onResult)
+        }
+    }
+
+    private suspend fun finishChangePhoneNumber(
+        result: Result<String>,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        result.fold(
+            onSuccess = { newNumber ->
+                val oldNumber = repository.currentUser.value.phoneNumber
+                val cur = repository.currentUser.value
+                repository.applyVerifiedPhoneNumberLocally(newNumber)
+                // Move the cloud profile + directory entry to the new
+                // number and remove the old directory entry, so contacts
+                // find this account by the new number only.
+                userProfileRepo?.saveUserProfile(
+                    displayName = cur.name,
+                    phoneNumber = newNumber,
+                    countryCode = cur.country.code,
+                    email = cur.email,
+                    photoUri = cur.avatarUrl,
+                    statusBio = cur.statusBio,
+                    onboardingCompleted = true,
+                    backupConfigured = true
+                )
+                if (oldNumber.isNotBlank() && oldNumber != newNumber) {
+                    userProfileRepo?.deleteDirectoryEntry(oldNumber)
+                }
+                changeNumberVerificationId = null
+                changeNumberNewE164 = ""
+                onResult(true, "Your Rabta number is now $newNumber.")
+            },
+            onFailure = { err ->
+                onResult(false, err.localizedMessage ?: "Number change failed.")
+            }
+        )
     }
 
     fun updateUserProfileDetails(name: String, statusBio: String, photoUri: String) {

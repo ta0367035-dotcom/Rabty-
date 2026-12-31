@@ -36,14 +36,14 @@ class RabtaAuthFlowTest {
         assertEquals("+923001234567", RabtaAuthManager.formatE164PhoneNumber("+92", "0300-123 4567"))
         assertEquals("+923001234567", RabtaAuthManager.formatE164PhoneNumber("+92", "923001234567"))
         assertEquals("+923001234567", RabtaAuthManager.formatE164PhoneNumber("+92", "0092 300 1234567"))
-        assertEquals("+966594058394", RabtaAuthManager.formatE164PhoneNumber("+966", "0594058394"))
-        assertEquals("+966594058394", RabtaAuthManager.formatE164PhoneNumber("+966", "966594058394"))
-        assertEquals("+966594058394", RabtaAuthManager.formatE164PhoneNumber("+966", "00966 59 405 8394"))
+        assertEquals("+966501234567", RabtaAuthManager.formatE164PhoneNumber("+966", "0501234567"))
+        assertEquals("+966501234567", RabtaAuthManager.formatE164PhoneNumber("+966", "966501234567"))
+        assertEquals("+966501234567", RabtaAuthManager.formatE164PhoneNumber("+966", "059 123 4567"))
         assertEquals("+14155552671", RabtaAuthManager.formatE164PhoneNumber("+1", "415 555 2671"))
         assertNull(RabtaAuthManager.formatE164PhoneNumber("+92", "123"))
         assertNull(RabtaAuthManager.formatE164PhoneNumber("+92", "30012"))
-        assertNull(RabtaAuthManager.formatE164PhoneNumber("+966", "59405"))
-        assertNull(RabtaAuthManager.formatE164PhoneNumber("+966", "5940583941"))
+        assertNull(RabtaAuthManager.formatE164PhoneNumber("+966", "50123"))
+        assertNull(RabtaAuthManager.formatE164PhoneNumber("+966", "5012345671"))
         assertNull(RabtaAuthManager.formatE164PhoneNumber("", "3001234567"))
     }
 
@@ -130,8 +130,8 @@ class RabtaAuthFlowTest {
         assertSame(activity, wrapped.findActivity())
         assertNull(ContextWrapper(app).findActivity())
 
-        val saudiE164 = RabtaAuthManager.formatE164PhoneNumber("+966", "594058394")
-        assertEquals("+966594058394", saudiE164)
+        val saudiE164 = RabtaAuthManager.formatE164PhoneNumber("+966", "501234567")
+        assertEquals("+966501234567", saudiE164)
 
         val callbacks = object : PhoneAuthProvider.OnVerificationStateChangedCallbacks() {
             override fun onVerificationCompleted(p0: com.google.firebase.auth.PhoneAuthCredential) {}
@@ -163,7 +163,7 @@ class RabtaAuthFlowTest {
         var nullOutcome: com.example.firebase.PhoneOtpSendOutcome? = null
         RabtaAuthManager.sendPhoneOtp(
             activity = null,
-            e164PhoneNumber = "+966594058394",
+            e164PhoneNumber = "+966501234567",
             auth = FirebaseAuth.getInstance(),
             scope = scope
         ) { nullOutcome = it }

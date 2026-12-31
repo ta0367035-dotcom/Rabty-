@@ -293,10 +293,10 @@ fun ChatsScreen(
                             viewModel.repository.setConversationUnread(chat.id, nextUnread)
                         },
                         onSimCall = {
-                            viewModel.promptSimCall(chat.title, chat.recipientPhone.ifBlank { "+92 301 9876543" })
+                            viewModel.promptSimCall(chat.title, chat.recipientPhone)
                         },
                         onDirectSms = {
-                            viewModel.promptSimSms(chat.title, chat.recipientPhone.ifBlank { "+92 301 9876543" })
+                            viewModel.promptSimSms(chat.title, chat.recipientPhone)
                         },
                         onDeleteChat = {
                             viewModel.repository.deleteConversation(chat.id)

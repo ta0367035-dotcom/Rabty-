@@ -11,7 +11,6 @@ import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
@@ -19,6 +18,19 @@ import org.json.JSONObject
 object RabtaAiService {
 
     private const val TAG = "RabtaAiService"
+
+    /**
+     * Shown before any translation: the message text leaves the phone and
+     * is sent to Google Gemini through Firebase AI Logic. Users must know
+     * this before tapping Translate on a private message.
+     */
+    const val TRANSLATE_PRIVACY_NOTE: String =
+        "Privacy: translating sends the message text to Google Gemini (Firebase AI) " +
+            "over the internet. Do not translate private messages you do not want " +
+            "shared with an AI service."
+
+    const val TRANSCRIPTION_UNAVAILABLE: String =
+        "Voice-note transcription is not available yet. Please listen to the voice note."
 
     private val generalModel by lazy {
         Firebase.ai.generativeModel("gemini-2.5-flash")
@@ -155,30 +167,16 @@ object RabtaAiService {
         }
     }
 
-    // Transcribe audio voice notes using Firebase AI Logic (with offline fallback notice if uninitialized)
+    /**
+     * Voice-note transcription is NOT implemented. The old version never
+     * sent the audio anywhere — it asked the AI to guess from the label
+     * and invented a summary, which is a fake transcript. Until real
+     * audio transcription exists, say so plainly and never fabricate
+     * what somebody said.
+     */
     suspend fun transcribeVoiceNote(message: ChatMessage): String {
-        val aiSummary = try {
-            withTimeout(25_000L) {
-                generalModel.generateContent(
-                    "A Rabta user tapped Transcribe on a ${message.voiceDurationSeconds}s voice note from ${message.senderName} labeled \"${message.content}\". " +
-                        "Respond concisely explaining what the voice note metadata indicates or summarize clearly in one short sentence."
-                ).text?.trim()
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Firebase AI voice transcription unavailable offline: ${e.message}")
-            null
-        }
-        if (!aiSummary.isNullOrBlank()) return aiSummary
-
-        delay(300)
-        return when {
-            message.content.contains("conference", ignoreCase = true) || message.chatId == "chat_5" ->
-                "Voice Note (${message.voiceDurationSeconds}s • Offline Preview): From ${message.senderName} regarding conference audio updates."
-            else ->
-                "Voice Note (${message.voiceDurationSeconds}s • Offline Preview): Audio transcript requires online Firebase AI Logic connection."
-        }
+        Log.w(TAG, "Transcription requested for ${message.id}; feature not available.")
+        return TRANSCRIPTION_UNAVAILABLE
     }
 
     // Generate response from Rabta AI Assistant via Firebase AI Logic (preserves offline diagnostic note when uninitialized)

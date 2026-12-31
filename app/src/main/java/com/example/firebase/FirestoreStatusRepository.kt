@@ -4,6 +4,10 @@ import android.content.Context
 import androidx.annotation.Keep
 import com.example.R
 import com.example.model.StatusUpdate
+import com.example.util.PreparedRabtaMedia
+import com.example.util.RabtaMediaBlobStore
+import com.example.util.RabtaMediaDescriptor
+import java.io.File
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
@@ -131,9 +135,24 @@ class FirestoreStatusRepository(
             .distinct()
             .take(200)
         // A local content:// photo uri is meaningless (and private) on other
-        // phones; only publish media that is already a web URL.
-        val publishableMedia = status.mediaUrl
-            ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        // phones. Photo/video status media must be uploaded as chunks first
+        // (uploadStatusMedia) and travel as a rabta-media:// descriptor.
+        // Fail loudly instead of silently stripping the media, so the user
+        // never believes a photo status was posted when only text went out.
+        val rawMedia = status.mediaUrl?.takeIf { it.isNotBlank() }
+        if (rawMedia != null &&
+            !RabtaMediaDescriptor.isDescriptor(rawMedia) &&
+            !rawMedia.startsWith("http://") &&
+            !rawMedia.startsWith("https://")
+        ) {
+            return Result.failure(
+                IllegalStateException(
+                    "Status photo/video was not uploaded yet, so it cannot be posted. " +
+                        "Please attach it again."
+                )
+            )
+        }
+        val publishableMedia = rawMedia
         val publishableAvatar = status.userAvatar
             .takeIf { it.startsWith("http://") || it.startsWith("https://") }
             .orEmpty()
@@ -201,12 +220,67 @@ class FirestoreStatusRepository(
         }
     }
 
+    fun currentUid(): String? = auth.currentUser?.uid
+
+    /**
+     * Uploads status photo/video as encrypted Firestore chunks for
+     * [audienceUids] with the owner's [visibility] scope. Returns the
+     * rabta-media:// descriptor to post as the status mediaUrl. Video
+     * duration (max 60s) and size limits are enforced while preparing.
+     */
+    suspend fun uploadStatusMedia(
+        prepared: PreparedRabtaMedia,
+        visibility: String,
+        audienceUids: List<String>,
+        expiresAtEpoch: Long,
+        onProgress: (sentChunks: Int, totalChunks: Int) -> Unit = { _, _ -> }
+    ): Result<String> {
+        val uid = auth.currentUser?.uid
+            ?: return Result.failure(IllegalStateException("Sign in first to post a status."))
+        return RabtaMediaBlobStore.upload(
+            db = db,
+            ownerUid = uid,
+            audienceUids = audienceUids,
+            visibility = visibility,
+            prepared = prepared,
+            expiresAtEpoch = expiresAtEpoch,
+            onProgress = onProgress
+        )
+    }
+
+    /** Downloads + decrypts status media into the local cache; returns the file. */
+    suspend fun downloadStatusMedia(
+        context: Context,
+        descriptorString: String,
+        onProgress: (gotChunks: Int, totalChunks: Int) -> Unit = { _, _ -> }
+    ): Result<File> = RabtaMediaBlobStore.downloadToCache(context, db, descriptorString, onProgress)
+
+    /** True when the status document really exists on the server. */
+    suspend fun statusExistsInCloud(statusId: String): Boolean {
+        if (auth.currentUser == null) return false
+        val cleanId = FirestoreChatRepository.sanitizeFirestoreDocId(statusId)
+        return runCatching {
+            db.collection(COLLECTION_STATUSES).document(cleanId).get().await().exists()
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Deletes the status document AND its media chunks, so a deleted
+     * status disappears from other phones too instead of living on there
+     * until the 24-hour expiry.
+     */
     suspend fun deleteStatusInCloud(statusId: String): Result<Unit> {
         if (auth.currentUser == null) return Result.success(Unit)
         val cleanId = FirestoreChatRepository.sanitizeFirestoreDocId(statusId)
         val docRef = db.collection(COLLECTION_STATUSES).document(cleanId)
         return try {
+            val mediaDescriptor = runCatching {
+                docRef.get().await().getString("mediaUrl")
+            }.getOrNull()
             docRef.delete().await()
+            // Best-effort chunk cleanup; the status doc is already gone, so
+            // nobody can discover the descriptor any more.
+            RabtaMediaBlobStore.delete(db, mediaDescriptor)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e

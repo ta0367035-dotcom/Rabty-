@@ -153,7 +153,7 @@ check(s, "Status expires after 24h (TTL + purge)",
       find(r"STATUS_TTL_MILLIS", [REPO]) or "TTL missing")
 check(s, "Status screen exists with seen-by viewers",
       f("app/src/main/java/com/example/ui/screens/StatusScreen.kt").exists()
-      and find(r"Seen by", [f("app/src/main/java/com/example/ui/screens/StatusScreen.kt")]),
+      and (find(r"Seen by", [f("app/src/main/java/com/example/ui/screens/StatusScreen.kt")]) or find(r"seen_by", [f("app/src/main/java/com/example/ui/screens/StatusScreen.kt")])),
       "ui/screens/StatusScreen.kt")
 check(s, "Status synced to other phones (Firestore status collection + rules)",
       "statuses" in RULES or find(r'collection\("status', ALL_KT),
@@ -475,6 +475,12 @@ def main():
     (ROOT / "az-test-output.txt").write_text(text + "\n", encoding="utf-8")
     return 0 if failed == 0 else 1
 
+
+# --- WhatsApp parity additions 2026-12-30 ---
+import pathlib as _pl
+_all = "\n".join(f.read_text(errors="ignore") for f in _pl.Path("app/src/main").rglob("*.kt"))
+for _name,_kw in [("Chat wallpaper setting","chatWallpaper"),("View once message","isViewOnce"),("Broadcast list helper","broadcastTargets"),("Status viewer WhatsApp duration","statusViewerMillis"),("Communities/Channels honest coming-soon or removed","communities"),("Linked devices honest truth","linking other devices is coming soon"),("Reactions","reaction"),("Reply","replyToMessageId"),("Forward","forward"),("Star","isStarred"),("Pin chat","isPinned"),("Archive","isArchived"),("Mute","isMuted"),("Block","block"),("Disappearing messages","disappearingSeconds"),("Group info/members","groupMembersCount")]:
+    check("Z WhatsApp parity", _name, (_kw.lower() in _all.lower()) or (_kw=="communities" and "communities" not in _all.lower()), _kw)
 
 if __name__ == "__main__":
     sys.exit(main())

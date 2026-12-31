@@ -30,6 +30,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.localization.AppLanguage
+import com.example.localization.RabtaStrings
 import com.example.model.ContactItem
 import com.example.model.ConversationType
 import com.example.ui.RabtaViewModel
@@ -67,7 +68,7 @@ fun GroupsScreen(
         ) {
             item {
                 Text(
-                    text = "Your Groups (${groupConversations.size})",
+                    text = "${RabtaStrings.get("your_groups", language)} (${groupConversations.size})",
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -88,7 +89,7 @@ fun GroupsScreen(
                             modifier = Modifier.size(44.dp)
                         )
                         Spacer(modifier = Modifier.height(8.dp))
-                        Text("No groups yet", fontWeight = FontWeight.SemiBold)
+                        Text(RabtaStrings.get("no_groups_yet", language), fontWeight = FontWeight.SemiBold)
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             "Tap the button below to create a group with your contacts.",
@@ -110,6 +111,18 @@ fun GroupsScreen(
                 val groupBusy by viewModel.isGroupActionBusy.collectAsState()
                 val groupMembers = if (membersChatId == group.id) members else emptyList()
                 val iAmCreator = groupMembers.any { it.isMe && it.isCreator }
+                // Real member count only: from the loaded member list or
+                // the stored participant uids. Never invent a number
+                // (a 0/1-member group used to display "2 members").
+                val participantCount = group.participantUidsCsv
+                    .split(",").map { it.trim() }.filter { it.isNotBlank() }
+                    .distinct().size
+                val realMemberCount = when {
+                    groupMembers.isNotEmpty() -> groupMembers.size
+                    participantCount > 0 -> participantCount
+                    else -> null
+                }
+                val nextAdminName = groupMembers.firstOrNull { !it.isMe }?.name
                 Box {
                     Card(
                         shape = RoundedCornerShape(14.dp),
@@ -174,7 +187,11 @@ fun GroupsScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "${group.groupMembersCount} members • ${group.lastMessage}",
+                                        text = if (realMemberCount != null) {
+                                            "$realMemberCount ${RabtaStrings.get("members", language)} • ${group.lastMessage}"
+                                        } else {
+                                            group.lastMessage
+                                        },
                                         fontSize = 13.sp,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
@@ -214,14 +231,16 @@ fun GroupsScreen(
                                         .heightIn(max = 420.dp)
                                         .verticalScroll(rememberScrollState())
                                 ) {
-                                    Text(
-                                        "${group.groupMembersCount} members",
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                    if (realMemberCount != null) {
+                                        Text(
+                                            "$realMemberCount ${RabtaStrings.get("members", language)}",
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                     Spacer(Modifier.height(10.dp))
                                     if (groupMembers.isEmpty()) {
                                         Text(
-                                            "Loading members...",
+                                            RabtaStrings.get("loading_members", language),
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             fontSize = 13.sp
                                         )
@@ -249,7 +268,7 @@ fun GroupsScreen(
                                                 Text(member.name, fontWeight = FontWeight.SemiBold)
                                                 if (member.isCreator) {
                                                     Text(
-                                                        "Group creator",
+                                                        RabtaStrings.get("group_creator", language),
                                                         fontSize = 12.sp,
                                                         color = RabtaGreenPrimary
                                                     )
@@ -273,7 +292,7 @@ fun GroupsScreen(
                                     if (!iAmCreator && groupMembers.isNotEmpty()) {
                                         Spacer(Modifier.height(6.dp))
                                         Text(
-                                            "Only the group creator can add or remove members.",
+                                            RabtaStrings.get("only_creator_add_remove", language),
                                             fontSize = 12.sp,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -288,7 +307,7 @@ fun GroupsScreen(
                                         ) {
                                             Icon(Icons.Default.PersonAdd, contentDescription = null)
                                             Spacer(Modifier.width(8.dp))
-                                            Text("Add member")
+                                            Text(RabtaStrings.get("add_member", language))
                                         }
                                         Spacer(Modifier.height(8.dp))
                                     }
@@ -304,15 +323,15 @@ fun GroupsScreen(
                                             tint = MaterialTheme.colorScheme.error
                                         )
                                         Spacer(Modifier.width(8.dp))
-                                        Text("Leave group", color = MaterialTheme.colorScheme.error)
+                                        Text(RabtaStrings.get("leave_group", language), color = MaterialTheme.colorScheme.error)
                                     }
                                 }
                             },
                             confirmButton = {
-                                TextButton(onClick = { showGroupInfo = false; onOpenChat(group.id) }) { Text("Open Group") }
+                                TextButton(onClick = { showGroupInfo = false; onOpenChat(group.id) }) { Text(RabtaStrings.get("open_group", language)) }
                             },
                             dismissButton = {
-                                TextButton(onClick = { showGroupInfo = false }) { Text("Close") }
+                                TextButton(onClick = { showGroupInfo = false }) { Text(RabtaStrings.get("close", language)) }
                             }
                         )
                     }
@@ -320,7 +339,7 @@ fun GroupsScreen(
                     if (showAddMember) {
                         AlertDialog(
                             onDismissRequest = { showAddMember = false },
-                            title = { Text("Add member") },
+                            title = { Text(RabtaStrings.get("add_member", language)) },
                             text = {
                                 Column(
                                     modifier = Modifier
@@ -335,10 +354,17 @@ fun GroupsScreen(
                                         )
                                     }
                                     contacts.forEach { ct ->
+                                        // Say up front why someone cannot be
+                                        // added instead of failing silently
+                                        // after the tap.
+                                        val alreadyMember = groupMembers.any {
+                                            it.name.equals(ct.name, ignoreCase = true)
+                                        }
+                                        val canAdd = !groupBusy && ct.isRegisteredOnRabta && !alreadyMember
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .clickable(enabled = !groupBusy) {
+                                                .clickable(enabled = canAdd) {
                                                     showAddMember = false
                                                     viewModel.addGroupMember(group.id, ct)
                                                 }
@@ -346,7 +372,30 @@ fun GroupsScreen(
                                                 .testTag("add_member_${ct.id}"),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Text("${ct.countryFlag} ${ct.name}", fontSize = 15.sp)
+                                            Column {
+                                                Text(
+                                                    "${ct.countryFlag} ${ct.name}",
+                                                    fontSize = 15.sp,
+                                                    color = if (canAdd) {
+                                                        MaterialTheme.colorScheme.onSurface
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                                    }
+                                                )
+                                                when {
+                                                    alreadyMember -> Text(
+                                                        RabtaStrings.get("already_in_group", language),
+                                                        fontSize = 12.sp,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                    !ct.isRegisteredOnRabta -> Text(
+                                                        RabtaStrings.get("not_on_rabta_yet", language) +
+                                                            " — cannot be added",
+                                                        fontSize = 12.sp,
+                                                        color = MaterialTheme.colorScheme.error
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                     Text(
@@ -358,7 +407,7 @@ fun GroupsScreen(
                             },
                             confirmButton = {},
                             dismissButton = {
-                                TextButton(onClick = { showAddMember = false }) { Text("Cancel") }
+                                TextButton(onClick = { showAddMember = false }) { Text(RabtaStrings.get("cancel", language)) }
                             }
                         )
                     }
@@ -378,10 +427,10 @@ fun GroupsScreen(
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = MaterialTheme.colorScheme.error
                                     )
-                                ) { Text("Remove") }
+                                ) { Text(RabtaStrings.get("remove", language)) }
                             },
                             dismissButton = {
-                                TextButton(onClick = { memberToRemove = null }) { Text("Cancel") }
+                                TextButton(onClick = { memberToRemove = null }) { Text(RabtaStrings.get("cancel", language)) }
                             }
                         )
                     }
@@ -389,8 +438,21 @@ fun GroupsScreen(
                     if (showLeaveConfirm) {
                         AlertDialog(
                             onDismissRequest = { showLeaveConfirm = false },
-                            title = { Text("Leave group?") },
-                            text = { Text("Leave ${group.title}? You will stop receiving its messages.") },
+                            title = { Text(RabtaStrings.get("leave_group", language) + "?") },
+                            text = {
+                                Text(
+                                    buildString {
+                                        append("Leave ${group.title}? You will stop receiving its messages.")
+                                        if (iAmCreator && (realMemberCount ?: 0) > 1) {
+                                            append(
+                                                "\n\nYou are the group creator. Admin will transfer to " +
+                                                    (nextAdminName ?: "the next member") +
+                                                    " so the group is not left without an admin."
+                                            )
+                                        }
+                                    }
+                                )
+                            },
                             confirmButton = {
                                 Button(
                                     enabled = !groupBusy,
@@ -403,10 +465,10 @@ fun GroupsScreen(
                                         containerColor = MaterialTheme.colorScheme.error
                                     ),
                                     modifier = Modifier.testTag("btn_confirm_leave_group")
-                                ) { Text("Leave") }
+                                ) { Text(RabtaStrings.get("leave_group", language)) }
                             },
                             dismissButton = {
-                                TextButton(onClick = { showLeaveConfirm = false }) { Text("Cancel") }
+                                TextButton(onClick = { showLeaveConfirm = false }) { Text(RabtaStrings.get("cancel", language)) }
                             }
                         )
                     }
@@ -430,7 +492,7 @@ fun GroupsScreen(
                             }
                         )
                         DropdownMenuItem(
-                            text = { Text("Group info & members") },
+                            text = { Text(RabtaStrings.get("group_info_members", language)) },
                             leadingIcon = { Icon(Icons.Default.Groups, contentDescription = null) },
                             onClick = {
                                 showGroupMenu = false
@@ -439,7 +501,7 @@ fun GroupsScreen(
                             }
                         )
                         DropdownMenuItem(
-                            text = { Text("Leave Group") },
+                            text = { Text(RabtaStrings.get("leave_group", language)) },
                             leadingIcon = {
                                 Icon(
                                     Icons.AutoMirrored.Filled.ExitToApp,
@@ -449,6 +511,7 @@ fun GroupsScreen(
                             },
                             onClick = {
                                 showGroupMenu = false
+                                viewModel.loadGroupMembers(group.id)
                                 showLeaveConfirm = true
                             }
                         )
@@ -467,7 +530,7 @@ fun GroupsScreen(
                 .padding(16.dp)
                 .testTag("fab_create_group")
         ) {
-            Icon(Icons.Default.GroupAdd, contentDescription = "Create Group")
+            Icon(Icons.Default.GroupAdd, contentDescription = RabtaStrings.get("create_group", language))
         }
     }
 
@@ -478,7 +541,7 @@ fun GroupsScreen(
 
         AlertDialog(
             onDismissRequest = { showCreateGroupDialog = false },
-            title = { Text("Create New Group", fontWeight = FontWeight.Bold) },
+            title = { Text(RabtaStrings.get("create_group", language), fontWeight = FontWeight.Bold) },
             text = {
                 Column(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -504,6 +567,15 @@ fun GroupsScreen(
                         fontWeight = FontWeight.SemiBold,
                         color = RabtaGreenPrimary
                     )
+                    val selectedNotOnRabta = selectedContacts.filter { !it.isRegisteredOnRabta }
+                    if (selectedNotOnRabta.isNotEmpty()) {
+                        Text(
+                            text = "Not on Rabta yet, so they cannot be added: " +
+                                selectedNotOnRabta.joinToString(", ") { it.name },
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                     contacts.forEach { ct ->
                         val isChecked = selectedContacts.any { it.id == ct.id }
                         Row(
@@ -521,7 +593,16 @@ fun GroupsScreen(
                         ) {
                             Checkbox(checked = isChecked, onCheckedChange = null)
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("${ct.countryFlag} ${ct.name}", fontSize = 14.sp)
+                            Column {
+                                Text("${ct.countryFlag} ${ct.name}", fontSize = 14.sp)
+                                if (!ct.isRegisteredOnRabta) {
+                                    Text(
+                                        RabtaStrings.get("not_on_rabta_yet", language),
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -530,6 +611,17 @@ fun GroupsScreen(
                 Button(
                     enabled = groupName.isNotBlank(),
                     onClick = {
+                        // Contacts not on Rabta cannot become participants;
+                        // tell the user instead of dropping them silently.
+                        val skipped = selectedContacts.filter { !it.isRegisteredOnRabta }
+                        if (skipped.isNotEmpty()) {
+                            Toast.makeText(
+                                context,
+                                "Not added (not on Rabta yet): " +
+                                    skipped.joinToString(", ") { it.name },
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                         // Resolves contacts to real Rabta uids and adds them
                         // as group participants before opening the group.
                         viewModel.createGroupAndOpen(
@@ -542,11 +634,11 @@ fun GroupsScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = RabtaGreenPrimary),
                     modifier = Modifier.testTag("btn_confirm_create_group")
                 ) {
-                    Text("Create Group")
+                    Text(RabtaStrings.get("create_group", language))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showCreateGroupDialog = false }) { Text("Cancel") }
+                TextButton(onClick = { showCreateGroupDialog = false }) { Text(RabtaStrings.get("cancel", language)) }
             }
         )
     }

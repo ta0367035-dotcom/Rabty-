@@ -47,7 +47,7 @@ fun SettingsScreen(
     val currentUser by viewModel.repository.currentUser.collectAsState()
     val prefs by viewModel.repository.userPreferences.collectAsState()
     var showThemeDialog by remember { mutableStateOf(false) }
-    var showQrIdentityDialog by remember { mutableStateOf(false) }
+    var showIdentityDialog by remember { mutableStateOf(false) }
     var showSignOutDialog by remember { mutableStateOf(false) }
     var showEditProfileDialog by remember { mutableStateOf(false) }
     val adminAccessMessage by viewModel.adminAccessMessage.collectAsState()
@@ -133,11 +133,13 @@ fun SettingsScreen(
                         Icon(Icons.Default.Edit, contentDescription = "Edit Profile", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
 
+                    // No QR code exists yet; this shows the real device
+                    // identity fingerprint as text, honestly labelled.
                     IconButton(
-                        onClick = { showQrIdentityDialog = true },
-                        modifier = Modifier.testTag("btn_qr_identity")
+                        onClick = { showIdentityDialog = true },
+                        modifier = Modifier.testTag("btn_identity_fingerprint")
                     ) {
-                        Icon(Icons.Default.QrCode, contentDescription = "Show Rabta Identity QR", tint = RabtaGreenPrimary)
+                        Icon(Icons.Default.Fingerprint, contentDescription = "Show Rabta identity fingerprint", tint = RabtaGreenPrimary)
                     }
                 }
             }
@@ -150,7 +152,7 @@ fun SettingsScreen(
                 icon = Icons.Outlined.Key,
                 iconColor = RabtaGreenPrimary,
                 title = RabtaStrings.get("account", language),
-                subtitle = "Two-step PIN (${if (prefs.twoStepEnabled) "On" else "Off"}), change number, security alerts",
+                subtitle = "PIN (${if (prefs.twoStepEnabled) "On" else "Off"}), app lock, change number by SMS code",
                 testTag = "settings_account_security",
                 onClick = { viewModel.navigateTo(Screen.ACCOUNT_SECURITY) }
             )
@@ -158,14 +160,14 @@ fun SettingsScreen(
                 icon = Icons.Outlined.Lock,
                 iconColor = RabtaGreenPrimary,
                 title = RabtaStrings.get("privacy", language),
-                subtitle = "Read receipts, last seen, blocked contacts, disappearing chats",
+                subtitle = "Read receipts, profile photo, blocked contacts, disappearing chats",
                 testTag = "settings_privacy",
                 onClick = { viewModel.navigateTo(Screen.PRIVACY_SETTINGS) }
             )
             SettingsItemRow(
                 icon = Icons.Outlined.Devices,
                 iconColor = RabtaGreenPrimary,
-                title = "Linked Devices",
+                title = RabtaStrings.get("linked_devices", language),
                 subtitle = "This phone only for now — linking other devices is coming soon",
                 testTag = "settings_linked_devices",
                 onClick = { viewModel.navigateTo(Screen.LINKED_DEVICES) }
@@ -202,8 +204,8 @@ fun SettingsScreen(
             SettingsItemRow(
                 icon = Icons.Outlined.Storage,
                 iconColor = RabtaGreenPrimary,
-                title = "Storage & Data",
-                subtitle = "Media visibility, SQLite database & cache cleanup",
+                title = RabtaStrings.get("storage_data", language),
+                subtitle = "Local database (not encrypted) & cache cleanup",
                 testTag = "settings_storage",
                 onClick = { viewModel.navigateTo(Screen.STORAGE_SETTINGS) }
             )
@@ -219,8 +221,7 @@ fun SettingsScreen(
 
         // Preferences
         item {
-            SettingsItemRow(icon = Icons.Outlined.Devices, iconColor = RabtaGreenPrimary, title = "Communities & Channels", subtitle = "Coming soon — not available yet", testTag = "settings_communities_channels", onClick = {})
-            SettingsCategoryHeader(title = "Preferences")
+            SettingsCategoryHeader(title = RabtaStrings.get("preferences", language))
             SettingsItemRow(
                 icon = Icons.Outlined.Language,
                 iconColor = RabtaGreenPrimary,
@@ -284,7 +285,7 @@ fun SettingsScreen(
             SettingsItemRow(
                 icon = Icons.AutoMirrored.Outlined.Logout,
                 iconColor = RabtaCallRed,
-                title = "Sign Out",
+                title = RabtaStrings.get("sign_out", language),
                 subtitle = "Sign out and return to Rabta login screen",
                 testTag = "settings_sign_out",
                 onClick = { showSignOutDialog = true }
@@ -293,21 +294,43 @@ fun SettingsScreen(
     }
 
     if (showSignOutDialog) {
+        var clearLocalData by remember { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { showSignOutDialog = false },
             title = { Text("Sign Out of Rabta?", fontWeight = FontWeight.Bold) },
-            text = { Text("Your local chats remain encrypted on this device, and you will need to verify again to access private screens.") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Push notifications for this account will stop on this phone. " +
+                            "Chats on this phone are stored in a plain local database " +
+                            "(protected by Android app storage, not encrypted). " +
+                            "You will need an SMS code to sign in again."
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = clearLocalData,
+                            onCheckedChange = { clearLocalData = it },
+                            modifier = Modifier.testTag("checkbox_clear_local_data")
+                        )
+                        Text(
+                            "Also clear local chats, contacts, PIN, keys and backup " +
+                                "from this phone. Old messages may not open again after this.",
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            },
             confirmButton = {
                 Button(
                     onClick = {
                         showSignOutDialog = false
-                        viewModel.signOutUser(credentialManager)
+                        viewModel.signOutUser(credentialManager, clearLocalData)
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = RabtaCallRed)
                 ) { Text("Sign Out") }
             },
             dismissButton = {
-                TextButton(onClick = { showSignOutDialog = false }) { Text("Cancel") }
+                TextButton(onClick = { showSignOutDialog = false }) { Text(RabtaStrings.get("cancel", language)) }
             }
         )
     }
@@ -316,7 +339,7 @@ fun SettingsScreen(
         val currentDark by viewModel.repository.isDarkTheme.collectAsState()
         AlertDialog(
             onDismissRequest = { showThemeDialog = false },
-            title = { Text("Display & Theme", fontWeight = FontWeight.Bold) },
+            title = { Text(RabtaStrings.get("theme_mode", language), fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     ThemeOptionRow("System Default", currentDark == null) {
@@ -334,7 +357,7 @@ fun SettingsScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showThemeDialog = false }) { Text("Close") }
+                TextButton(onClick = { showThemeDialog = false }) { Text(RabtaStrings.get("close", language)) }
             }
         )
     }
@@ -360,7 +383,7 @@ fun SettingsScreen(
 
         AlertDialog(
             onDismissRequest = { showEditProfileDialog = false },
-            title = { Text("Edit Profile", fontWeight = FontWeight.Bold) },
+            title = { Text(RabtaStrings.get("edit_profile", language), fontWeight = FontWeight.Bold) },
             text = {
                 Column(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -400,7 +423,7 @@ fun SettingsScreen(
                         }
                         if (editedPhoto.isNotBlank()) {
                             TextButton(onClick = { editedPhoto = "" }) {
-                                Text("Remove", fontSize = 12.sp, color = RabtaCallRed)
+                                Text(RabtaStrings.get("remove", language), fontSize = 12.sp, color = RabtaCallRed)
                             }
                         }
                     }
@@ -430,18 +453,18 @@ fun SettingsScreen(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = RabtaGreenPrimary),
                     modifier = Modifier.testTag("btn_save_edited_profile")
-                ) { Text("Save") }
+                ) { Text(RabtaStrings.get("save", language)) }
             },
             dismissButton = {
-                TextButton(onClick = { showEditProfileDialog = false }) { Text("Cancel") }
+                TextButton(onClick = { showEditProfileDialog = false }) { Text(RabtaStrings.get("cancel", language)) }
             }
         )
     }
 
-    if (showQrIdentityDialog) {
+    if (showIdentityDialog) {
         val fingerprint = remember { viewModel.repository.getDeviceKeyFingerprint() }
         AlertDialog(
-            onDismissRequest = { showQrIdentityDialog = false },
+            onDismissRequest = { showIdentityDialog = false },
             title = { Text("Rabta Device Identity", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -456,7 +479,7 @@ fun SettingsScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showQrIdentityDialog = false }) { Text("Done") }
+                TextButton(onClick = { showIdentityDialog = false }) { Text(RabtaStrings.get("done", language)) }
             }
         )
     }

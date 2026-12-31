@@ -65,6 +65,32 @@ class AdminRepository(
         }
     }
 
+    /**
+     * The signed-in user's own accountStatus from users/{uid}
+     * ("APPROVED" when the field/profile does not exist yet, null when not
+     * signed in or the read fails). Client-side companion to the rules
+     * enforcement: the app should check this after login and, when it is
+     * SUSPENDED/REJECTED, stop cloud sync and tell the user plainly instead
+     * of letting every Firestore call fail silently. The rules block the
+     * actual reads/writes either way.
+     */
+    suspend fun checkOwnAccountStatus(): String? {
+        val uid = auth.currentUser?.uid ?: return null
+        return try {
+            val snap = db.collection(COLLECTION_USERS).document(uid).get().await()
+            if (!snap.exists()) "APPROVED"
+            else snap.getString("accountStatus")?.takeIf { it.isNotBlank() } ?: "APPROVED"
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** True only when the server says this account is suspended/rejected. */
+    suspend fun isOwnAccountSuspended(): Boolean =
+        checkOwnAccountStatus() in setOf("SUSPENDED", "REJECTED")
+
     /** All registered user profiles. Rules allow this only for admins. */
     suspend fun listUsersForAdmin(limit: Long = 200): Result<List<UserProfile>> {
         if (auth.currentUser == null) {
@@ -90,21 +116,59 @@ class AdminRepository(
      * accountStatus (+ updatedAt) on another user's profile.
      */
     suspend fun setUserAccountStatus(userUid: String, accountStatus: String): Result<Unit> {
-        if (auth.currentUser == null) {
-            return Result.failure(IllegalStateException("Sign in first."))
-        }
+        val ownUid = auth.currentUser?.uid
+            ?: return Result.failure(IllegalStateException("Sign in first."))
         val cleanStatus = accountStatus.trim().uppercase()
         if (cleanStatus !in setOf("APPROVED", "SUSPENDED", "REJECTED")) {
             return Result.failure(IllegalArgumentException("Unknown account status: $accountStatus"))
         }
+        if (userUid.isBlank()) {
+            return Result.failure(IllegalArgumentException("No user selected."))
+        }
+        // Verify admin rights on the server before writing, so a failure is
+        // reported to the admin instead of looking like it worked. The rules
+        // enforce the same thing; this only makes the error clear.
+        if (checkOwnAdminStatus() == null) {
+            return Result.failure(
+                IllegalStateException("This account is not an active admin, so the change was not saved.")
+            )
+        }
+        if (isOwnAccountSuspended()) {
+            return Result.failure(
+                IllegalStateException("Your own account is suspended, so the change was not saved.")
+            )
+        }
+        if (cleanStatus != "APPROVED" && userUid == ownUid) {
+            return Result.failure(
+                IllegalStateException("You cannot suspend or reject your own admin account.")
+            )
+        }
         val docRef = db.collection(COLLECTION_USERS).document(userUid)
         return try {
+            // Never suspend/reject another admin from the app; removing an
+            // admin is a deliberate admins/{uid} change, not a side effect.
+            if (cleanStatus != "APPROVED") {
+                val targetAdmin = db.collection(COLLECTION_ADMINS).document(userUid).get().await()
+                if (targetAdmin.exists() && targetAdmin.getBoolean("active") == true) {
+                    return Result.failure(
+                        IllegalStateException("That user is an admin. Remove their admin access first.")
+                    )
+                }
+            }
             docRef.update(
                 mapOf(
                     "accountStatus" to cleanStatus,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
+            // Read back and confirm, so the admin panel never shows a
+            // suspend/approve that the server did not actually store.
+            val saved = docRef.get().await().getString("accountStatus")
+            if (saved != cleanStatus) {
+                return Result.failure(
+                    IllegalStateException("The server did not save the new status. Please try again.")
+                )
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e

@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -24,13 +25,39 @@ import com.example.ui.theme.RabtaTheme
 import com.example.util.RabtaNotificationHelper
 
 class MainActivity : ComponentActivity() {
+
+    private var rabtaViewModelRef: RabtaViewModel? = null
+    private val pendingNotificationChatId = mutableStateOf<String?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.getStringExtra(RabtaNotificationHelper.EXTRA_CHAT_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { pendingNotificationChatId.value = it }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // App Lock: going to the background locks Rabta again, so coming
+        // back asks for the PIN (not only on a fresh launch). onStop is
+        // used instead of onPause so dialogs/pickers do not lock mid-use.
+        if (!isChangingConfigurations) {
+            rabtaViewModelRef?.onAppBackgrounded()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingNotificationChatId.value =
+            intent?.getStringExtra(RabtaNotificationHelper.EXTRA_CHAT_ID)
+                ?.takeIf { it.isNotBlank() }
         configureAppCheck(this, intent)
         RabtaNotificationHelper.ensureChannels(this)
         enableEdgeToEdge()
         setContent {
             val rabtaViewModel: RabtaViewModel = viewModel()
+            rabtaViewModelRef = rabtaViewModel
             val currentScreen by rabtaViewModel.currentScreen.collectAsState()
             val currentFirebaseUser by rabtaViewModel.currentFirebaseUser.collectAsState()
             val onboardingCompleted by rabtaViewModel.onboardingCompleted.collectAsState()
@@ -40,6 +67,18 @@ class MainActivity : ComponentActivity() {
             val simSheetTarget by rabtaViewModel.simSheetTarget.collectAsState()
             val internetCallNotice by rabtaViewModel.internetCallNotice.collectAsState()
             val isAppLocked by rabtaViewModel.isAppLocked.collectAsState()
+            val notificationChatId by pendingNotificationChatId
+            // Notification tap opens that chat once signed in, onboarded
+            // and unlocked; until then the request stays pending.
+            LaunchedEffect(notificationChatId, currentFirebaseUser?.uid, onboardingCompleted, isAppLocked) {
+                val chatId = notificationChatId
+                if (!chatId.isNullOrBlank() && currentFirebaseUser != null &&
+                    onboardingCompleted && !isAppLocked
+                ) {
+                    pendingNotificationChatId.value = null
+                    rabtaViewModel.openChat(chatId)
+                }
+            }
 
             // Auth Gate: never compose private/feature screens if Firebase Auth session is null
             val gatedScreen = remember(currentScreen, currentFirebaseUser, onboardingCompleted) {

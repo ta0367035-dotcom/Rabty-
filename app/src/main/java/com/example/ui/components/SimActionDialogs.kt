@@ -385,12 +385,13 @@ fun UnifiedSimCallSmsBottomSheet(
                         return@Button
                     }
                     if (mode == RabtaViewModel.SimActionMode.CALL) {
-                        val result = SimTelecomManager.initiateCellularCall(context, cleanPhone, selectedSim)
-                        result.onSuccess { msg ->
+                        val result = SimTelecomManager.initiateCellularCallDetailed(context, cleanPhone, selectedSim)
+                        result.onSuccess { callResult ->
+                            val msg = callResult.message
                             val resolvedCallName = editableName
                                 .takeIf { it.isNotBlank() && it != "Select Contact or Number" }
                                 ?: cleanPhone
-                            viewModel.repository.addCallRecord(
+                            if (callResult.startedDirectly) viewModel.repository.addCallRecord(
                                 name = resolvedCallName,
                                 phone = cleanPhone,
                                 type = CallType.SIM_CALL,
@@ -419,7 +420,6 @@ fun UnifiedSimCallSmsBottomSheet(
                                 deliveryState = state
                                 statusBanner = "${state.name}: $message"
                                 if (state == SmsDeliveryState.SENT ||
-                                    state == SmsDeliveryState.DELIVERED ||
                                     state == SmsDeliveryState.FALLBACK_COMPOSER
                                 ) {
                                     viewModel.repository.logDirectCarrierSms(

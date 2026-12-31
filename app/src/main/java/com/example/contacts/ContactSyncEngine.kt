@@ -72,17 +72,23 @@ class CompositeRabtaRegistrationMatcher(
         // 2. Query Firestore /rabta_directory/{sha256} when signed in with Firebase Auth
         val remainingPhones = normalizedPhones.filterNot { matches.containsKey(it) }
         if (remainingPhones.isNotEmpty() && isFirebaseSignedIn()) {
-            val hashToPhone = remainingPhones.associateBy { PhoneNumberHelper.sha256Hex(it) }
-            val remoteHits = runCatching {
-                UserProfileRepository(context).lookupDirectoryByHashes(hashToPhone.keys)
-            }.getOrDefault(emptyMap())
+            // Batch the remote lookup as well: lookupDirectoryByHashes caps
+            // a single call, so one big call would silently skip everyone
+            // past the cap.
+            val repository = UserProfileRepository(context)
+            for (batch in remainingPhones.chunked(ContactSyncEngine.DIRECTORY_LOOKUP_BATCH_SIZE)) {
+                val hashToPhone = batch.associateBy { PhoneNumberHelper.sha256Hex(it) }
+                val remoteHits = runCatching {
+                    repository.lookupDirectoryByHashes(hashToPhone.keys)
+                }.getOrDefault(emptyMap())
 
-            remoteHits.forEach { (hash, remoteName) ->
-                val phone = hashToPhone[hash] ?: return@forEach
-                matches[phone] = RabtaDirectoryMatch(
-                    displayName = remoteName.ifBlank { null },
-                    statusBio = "On Rabta"
-                )
+                remoteHits.forEach { (hash, remoteName) ->
+                    val phone = hashToPhone[hash] ?: return@forEach
+                    matches[phone] = RabtaDirectoryMatch(
+                        displayName = remoteName.ifBlank { null },
+                        statusBio = "On Rabta"
+                    )
+                }
             }
         }
 
@@ -97,6 +103,11 @@ class CompositeRabtaRegistrationMatcher(
 }
 
 object ContactSyncEngine {
+
+    /** Hashes per directory-lookup batch (kept under the lookup's own cap). */
+    const val DIRECTORY_LOOKUP_BATCH_SIZE = 100
+
+    private const val UPSERT_CHUNK_SIZE = 500
 
     /**
      * Reads phone numbers from Android's ContactsContract provider (requires READ_CONTACTS)
@@ -176,7 +187,14 @@ object ContactSyncEngine {
         val allNormalizedToCheck = (
             deviceContacts.map { it.normalizedPhone } + existingByNormalized.keys
             ).toSet()
-        val rabtaMatches = matcher.findRegisteredMatches(allNormalizedToCheck)
+        // Check in batches: the directory lookup underneath only handles a
+        // limited number of hashes per call (it used to stop at the first
+        // 150, so contacts after that were never matched). Batching here
+        // means every contact is checked, however large the address book.
+        val rabtaMatches = mutableMapOf<String, RabtaDirectoryMatch>()
+        for (batch in allNormalizedToCheck.chunked(DIRECTORY_LOOKUP_BATCH_SIZE)) {
+            rabtaMatches.putAll(matcher.findRegisteredMatches(batch.toSet()))
+        }
 
         var newAdded = 0
         val toUpsert = mutableListOf<ContactEntity>()
@@ -228,8 +246,10 @@ object ContactSyncEngine {
             )
         }
 
-        if (toUpsert.isNotEmpty()) {
-            database.contactDao().upsertAll(toUpsert)
+        // Upsert in chunks so a very large address book does not become
+        // one giant Room transaction.
+        for (chunk in toUpsert.chunked(UPSERT_CHUNK_SIZE)) {
+            database.contactDao().upsertAll(chunk)
         }
 
         val finalContacts = database.contactDao().getAllContactsOnce()

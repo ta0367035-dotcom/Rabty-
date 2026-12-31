@@ -171,7 +171,7 @@ fun TermsAndPrivacyScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Text(
-                                text = "خلاصہ: پیغامات Firebase کے ذریعے محفوظ راستے (encrypted in transit) سے جاتے ہیں؛ ڈیوائس سے ڈیوائس انکرپشن ابھی دستیاب نہیں۔ انٹرنیٹ یا بیلنس نہ ہونے پر سمپل سم کال اور ڈائریکٹ SMS آپ کے موبائل نیٹ ورک کے ذریعے کام کرتے ہیں۔",
+                                text = "خلاصہ: پیغام کا متن آپ کے فون پر خفیہ (encrypted) ہو کر کلاؤڈ میں جاتا ہے، اس لیے وہاں پڑھا نہیں جا سکتا؛ لیکن یہ ابھی دو اصل فونوں پر آزمایا نہیں گیا۔ چیٹ کے ارکان، بھیجنے والے کا نام اور وقت سرور کو نظر آتا ہے۔ اس فون پر چیٹس سادہ (غیر خفیہ) مقامی ڈیٹا بیس میں ہیں۔ انٹرنیٹ کال ابھی دستیاب نہیں؛ سم کال اور Direct SMS موبائل نیٹ ورک سے کام کرتے ہیں۔",
                                 fontSize = 12.sp,
                                 color = RabtaGoldDark,
                                 fontWeight = FontWeight.Medium
@@ -184,12 +184,12 @@ fun TermsAndPrivacyScreen(
                     0 -> {
                         val clauses = listOf(
                             "1. Eligibility & Authentic Mobile Number" to "You must register with an authentic mobile number verified by 6-digit SMS OTP. Automated spam, impersonation, or bulk unsolicited messaging is prohibited.",
-                            "2. Message Protection" to "Messages are protected in transit via Firebase. Device-to-device encryption is not available yet. Message text is stored in Cloud Firestore so it can be delivered. Do not share your SMS verification code with anyone.",
+                            "2. Message Protection" to "Message text is encrypted on your phone (AES-256-GCM, with the message key wrapped for each participant's device key) before it is stored in Cloud Firestore, so the stored message is ciphertext, not readable text. This has not yet been verified end-to-end on two real phones. Metadata - who is in a chat, sender name, message time and type - is visible to the server. Chats stored on this phone are in a plain (unencrypted) local database, protected by Android app storage and your phone lock/PIN. Backup files are encrypted with your own passphrase (PBKDF2 + AES-256-GCM). If you reinstall Rabta or change phone, old messages may not open because the device key changes. Do not share your SMS verification code with anyone.",
                             "3. Simple SIM Call & Direct Carrier SMS" to "When mobile data or internet balance is unavailable, Rabta offers one-tap fallback to your device's cellular SIM 1 / SIM 2 calling and Direct SMS. Standard telecom operator tariffs and roaming charges apply directly via your carrier.",
                             "4. Acceptable Community Conduct" to "Users must not transmit unlawful content, malware, fraud links, or abusive material. Verified Super Admins may suspend reported accounts from directory discovery while preserving your right to appeal or wipe your data.",
                             "5. Encrypted Backups & User Responsibility" to "Encrypted backup archives (.rabtabak) protect chat history with PBKDF2 + AES-256-GCM. You are solely responsible for remembering your backup passphrase.",
                             "6. Disappearing Messages & 24h Status" to "Messages sent in chats with a disappearing timer automatically purge locally after expiry. Status updates automatically expire after 24 hours.",
-                            "7. Account Deletion & Termination" to "You may permanently delete your account, profile, hashed phone discovery record, and local SQLite keys at any time inside Settings > Account & Security."
+                            "7. Account Deletion & Termination" to "You may permanently delete your account in Settings > Account & Security. This deletes your cloud profile, directory entry, sent cloud messages and chat threads, cloud statuses, published key, pending notifications and login account, plus local chats, PIN, keys and backup on this phone. Messages other people sent you may remain in their chats."
                         )
                         items(clauses) { (title, body) ->
                             LegalClauseCard(title = title, body = body)
@@ -197,11 +197,11 @@ fun TermsAndPrivacyScreen(
                     }
                     1 -> {
                         val privacyItems = listOf(
-                            "1. Message Privacy" to "Messages are protected in transit via Firebase. Device-to-device encryption is not available yet. Message text is stored as readable text (plaintext) in Cloud Firestore for delivery, so Rabta does not claim that nobody can read it. Only chat participants can open a chat in the app.",
+                            "1. Message Privacy" to "Message text is encrypted on your phone (AES-256-GCM, with the message key wrapped for each participant's device key) before it is stored in Cloud Firestore, so the stored message is ciphertext, not readable text. This has not yet been verified end-to-end on two real phones. Metadata - who is in a chat, sender name, message time and type - is visible to the server. Chats stored on this phone are in a plain (unencrypted) local database, protected by Android app storage and your phone lock/PIN. Backup files are encrypted with your own passphrase (PBKDF2 + AES-256-GCM). If you reinstall Rabta or change phone, old messages may not open because the device key changes. Only chat participants can open a chat in the app.",
                             "2. Phone Number Discovery Hashing" to "Your mobile number is normalized (E.164) and hashed with SHA-256 for contact matching so unencrypted address books are never published.",
                             "3. Dual-SIM & Carrier SMS Isolation" to "Direct SMS messages and SIM call logs are processed locally on your device using Android TelecomManager and SmsManager. Carrier SMS content is never uploaded to advertising networks.",
                             "4. AI Features Disclosure" to "Optional AI translation, voice note transcription, Rabta AI Assistant, and AI Sticker prompts only transmit the specific message you choose to translate or prompt.",
-                            "5. Data Retention & Local Deletion" to "Local chats remain in app storage on your device until deleted, expired via disappearing timers, or wiped via Account Deletion.",
+                            "5. Data Retention & Local Deletion" to "Local chats remain in a plain (unencrypted) database in app storage on your device until deleted, expired via disappearing timers, cleared at sign-out, or wiped via Account Deletion.",
                             "6. Zero Ad-Tracking Promise" to "Rabta does not sell personal phone numbers, contacts, call metadata, or chat activity to third-party data brokers."
                         )
                         items(privacyItems) { (title, body) ->
@@ -433,7 +433,7 @@ fun AppLockOverlay(viewModel: RabtaViewModel) {
                 }
                 Text("Rabta App Lock", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = RabtaGreenPrimary)
                 Text(
-                    text = "Enter your 6-digit Two-Step Security PIN to unlock your encrypted chats.",
+                    text = "Enter your 6-digit PIN to unlock Rabta on this phone.",
                     fontSize = 14.sp,
                     textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -445,7 +445,7 @@ fun AppLockOverlay(viewModel: RabtaViewModel) {
                     allowPlus = false,
                     maxLength = 6,
                     maskDigits = true,
-                    label = { Text("6-Digit App Lock PIN") },
+                    label = { Text("6-digit PIN") },
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("app_lock_pin_input")
@@ -457,9 +457,7 @@ fun AppLockOverlay(viewModel: RabtaViewModel) {
 
                 Button(
                     onClick = {
-                        if (!viewModel.unlockAppWithPin(pin)) {
-                            errorText = "Incorrect PIN. Try again."
-                        }
+                        errorText = viewModel.unlockAppWithPinDetailed(pin)
                     },
                     enabled = pin.length == 6,
                     colors = ButtonDefaults.buttonColors(containerColor = RabtaGreenPrimary),

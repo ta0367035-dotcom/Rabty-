@@ -51,7 +51,7 @@ private val serviceTopics = listOf(
     SupportServiceTopic(
         title = "Chat Privacy & Message Protection",
         category = TicketCategory.SECURITY,
-        summary = "Messages are protected in transit via Firebase. Device-to-device encryption is not available yet.",
+        summary = "Message text is encrypted on your phone before cloud storage (ciphertext only, not yet verified on two real phones). Metadata is visible to the server; chats on this phone are in a plain local database.",
         resolutionSteps = "Tap the lock banner inside a conversation to see how your messages are protected. Never share your SMS verification code with anyone."
     ),
     SupportServiceTopic(
