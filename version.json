@@ -1,6 +1,8 @@
 {
-  "versionCode": 50003,
-  "versionName": "5.0.3",
+  "versionCode": 50004,
+  "versionName": "5.0.4",
   "apkUrl": "https://github.com/ta0367035-dotcom/Rabty-/releases/latest/download/Rabta.apk",
-  "notes": "Rabta update: in-app Update section, ticks, status, profile photo."
+  "apkSha256": "9077ff54f3ad0b9ca3497daf041b8b3508645d2b5c7f4a74c1752b60a9bbf58b",
+  "apkSizeBytes": 8415567,
+  "notes": "Rabta v5.0.4: voice note, photo/video/document, status media, PIN, block, backup, logo, SIM call/SMS fixes."
 }
