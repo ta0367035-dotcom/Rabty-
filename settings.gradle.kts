@@ -25,3 +25,17 @@ dependencyResolutionManagement {
 rootProject.name = "Rabta"
 
 include(":app")
+
+gradle.buildFinished {
+    val f = failure
+    if (f != null) {
+        var e: Throwable? = f
+        var depth = 0
+        while (e != null && depth < 8) {
+            val msg = (e.message ?: e.toString()).replace("\n", " | ").take(900)
+            println("::error::BUILDFAIL " + msg)
+            e = e.cause
+            depth++
+        }
+    }
+}
