@@ -1,5 +1,6 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
 import java.time.Duration
+import java.util.Base64
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -21,7 +22,7 @@ run {
     fun restore(asset: String, vararg targets: String) {
       val src = assetsDir.resolve(asset)
       if (!src.isFile) return
-      val bytes = java.util.Base64.getMimeDecoder().decode(src.readText())
+      val bytes = Base64.getMimeDecoder().decode(src.readText())
       targets.forEach { target ->
         val out = project.file(target)
         out.parentFile.mkdirs()
