@@ -127,8 +127,8 @@ NOTE: static audit only - OTP SMS, 2-phone chat, SIM call/SMS and
        AppLanguage isRtl
 
 --- L Logo ---
- 50. [PASS] Brand logo file exists and is a real WebP (768px source)
-       app/src/main/res/drawable/rabta_brand_icon.webp size=43274 bytes
+ 50. [FAIL] Brand logo file exists and is a real WebP (768px source)
+       app/src/main/res/drawable/rabta_brand_icon.webp size=0 bytes
  51. [PASS] Launcher + round icons in all 5 densities, non-empty PNGs
        10/10 mipmap files
  52. [PASS] Adaptive icon foreground uses same brand logo
@@ -220,7 +220,8 @@ NOTE: static audit only - OTP SMS, 2-phone chat, SIM call/SMS and
        groupMembersCount
 
 ==============================================================================
-TOTAL: 91 checks | PASS: 90 | FAIL: 1
+TOTAL: 91 checks | PASS: 89 | FAIL: 2
 FAILED CHECKS:
+  50. [L Logo] Brand logo file exists and is a real WebP (768px source)
   75. [16. In-app update] version.json matches gradle version
 ==============================================================================

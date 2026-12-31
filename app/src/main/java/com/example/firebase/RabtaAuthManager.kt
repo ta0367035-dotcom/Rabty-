@@ -98,11 +98,11 @@ object RabtaAuthManager {
         return when {
             combined.startsWith("+92") -> {
                 val national = combined.removePrefix("+92")
-                if (national.length in 9..10 && national.firstOrNull() in '2'..'9') combined else null
+                if (national.length in 9..10 && (national.firstOrNull() ?: ' ') in '2'..'9') combined else null
             }
             combined.startsWith("+966") -> {
                 val national = combined.removePrefix("+966")
-                if (national.length == 9 && national.firstOrNull() in listOf('1', '2', '3', '4', '5', '6', '7', '8')) combined else null
+                if (national.length == 9 && (national.firstOrNull() ?: ' ') in listOf('1', '2', '3', '4', '5', '6', '7', '8')) combined else null
             }
             else -> {
                 val national = combined.drop(1 + dialDigits.length.coerceAtMost(combined.length - 1))

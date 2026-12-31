@@ -683,7 +683,7 @@ class RabtaViewModel(application: Application) : AndroidViewModel(application) {
                 ) {
                     // Session does not belong to the number that was entered:
                     // never open the app on it.
-                    auth.signOut(); _currentFirebaseUser.value = null
+                    firebaseAuth.signOut(); _currentFirebaseUser.value = null
                     _authErrorMessage.value =
                         "Phone verification did not complete for this number. Please request a new SMS code."
                 } else {

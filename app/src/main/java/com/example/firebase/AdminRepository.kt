@@ -89,7 +89,7 @@ class AdminRepository(
 
     /** True only when the server says this account is suspended/rejected. */
     suspend fun isOwnAccountSuspended(): Boolean =
-        checkOwnAccountStatus() in setOf("SUSPENDED", "REJECTED")
+        (checkOwnAccountStatus() ?: "") in setOf("SUSPENDED", "REJECTED")
 
     /** All registered user profiles. Rules allow this only for admins. */
     suspend fun listUsersForAdmin(limit: Long = 200): Result<List<UserProfile>> {
