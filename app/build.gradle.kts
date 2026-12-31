@@ -47,8 +47,8 @@ android {
     applicationId = "com.aistudio.rabta.chat"
     minSdk = 24
     targetSdk = 36
-    versionCode = 50004
-    versionName = "5.0.4"
+    versionCode = 50005
+    versionName = "5.0.5"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -57,11 +57,12 @@ android {
   // and updating Android apps in AI Studio.
   signingConfigs {
     create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
+      val keystorePath = System.getenv("RABTA_KEYSTORE_PATH")
+        ?: System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
       storeFile = file(keystorePath)
-      storePassword = System.getenv("STORE_PASSWORD")
-      keyAlias = "upload"
-      keyPassword = System.getenv("KEY_PASSWORD")
+      storePassword = System.getenv("RABTA_KEYSTORE_PASSWORD") ?: System.getenv("STORE_PASSWORD")
+      keyAlias = System.getenv("RABTA_KEY_ALIAS") ?: "upload"
+      keyPassword = System.getenv("RABTA_KEY_PASSWORD") ?: System.getenv("KEY_PASSWORD")
     }
     create("debugConfig") {
       storeFile = file("${rootDir}/debug.keystore")
@@ -82,6 +83,14 @@ android {
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
+      // Permanent Rabta signing key when CI provides it (RABTA_KEYSTORE_PATH):
+      // every update APK must carry the same certificate or Android refuses
+      // the in-app update with a package-conflict error. Without the key
+      // (local dev only) the default debug key is used; CI fails closed
+      // before building in that case, so a debug-signed APK never ships.
+      if (System.getenv("RABTA_KEYSTORE_PATH") != null) {
+        signingConfig = signingConfigs.getByName("release")
+      }
       // Minified/shrunk even in debug so the shareable APK stays small (was ~29 MB).
       isMinifyEnabled = true
       isShrinkResources = true

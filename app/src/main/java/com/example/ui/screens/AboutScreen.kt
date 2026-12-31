@@ -76,7 +76,7 @@ fun AboutScreen(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             item {
-                RabtaLogoEmblem(size = 112.dp)
+                RabtaLogoEmblem(size = 132.dp)
                 Spacer(modifier = Modifier.height(14.dp))
                 Text("رابطہ | Rabta", fontSize = 26.sp, fontWeight = FontWeight.Bold)
                 Spacer(modifier = Modifier.height(4.dp))
