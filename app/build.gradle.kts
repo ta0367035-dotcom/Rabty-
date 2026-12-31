@@ -11,6 +11,34 @@ plugins {
   alias(libs.plugins.google.services)
 }
 
+// Rabta final logo: the binary PNGs travel in the repo as base64 text under
+// logo-assets/ (the push route cannot carry binary files), so restore the
+// real PNGs into res/ before resources are processed. This keeps the
+// launcher icon and in-app logo the whole, uncut final logo on every build.
+run {
+  val assetsDir = rootProject.file("logo-assets")
+  if (assetsDir.isDirectory) {
+    fun restore(asset: String, vararg targets: String) {
+      val src = assetsDir.resolve(asset)
+      if (!src.isFile) return
+      val bytes = java.util.Base64.getMimeDecoder().decode(src.readText())
+      targets.forEach { target ->
+        val out = project.file(target)
+        out.parentFile.mkdirs()
+        if (!out.isFile || !out.readBytes().contentEquals(bytes)) out.writeBytes(bytes)
+      }
+    }
+    restore("rabta_brand_icon.b64.txt", "src/main/res/drawable/rabta_brand_icon.png")
+    listOf("mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi").forEach { density ->
+      restore(
+        "mipmap-$density.b64.txt",
+        "src/main/res/mipmap-$density/ic_launcher.png",
+        "src/main/res/mipmap-$density/ic_launcher_round.png"
+      )
+    }
+  }
+}
+
 android {
   namespace = "com.example"
   compileSdk = 36
