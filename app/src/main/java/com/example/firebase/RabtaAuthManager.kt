@@ -229,6 +229,20 @@ object RabtaAuthManager {
         if (cleanCode.length != 6) {
             return Result.failure(IllegalArgumentException("Please enter the 6-digit SMS verification code."))
         }
+        // Weak / well-known test codes must never open an account. If a real
+        // SMS ever contains one of these, tapping Resend issues a new code.
+        val digits = cleanCode.map { it.digitToInt() }
+        val isWeakCode = digits.distinct().size == 1 ||
+            digits.zipWithNext().all { (a, b) -> b == a + 1 } ||
+            digits.zipWithNext().all { (a, b) -> b == a - 1 }
+        if (isWeakCode) {
+            return Result.failure(
+                IllegalArgumentException(
+                    "Wrong code. Please enter the code that arrived by SMS on your number. " +
+                        "If no SMS arrived, tap Resend SMS Code."
+                )
+            )
+        }
         return try {
             val credential = PhoneAuthProvider.getCredential(verificationId, cleanCode)
             val result = auth.signInWithCredential(credential).await()

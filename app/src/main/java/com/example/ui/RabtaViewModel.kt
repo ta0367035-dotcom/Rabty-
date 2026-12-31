@@ -295,6 +295,7 @@ class RabtaViewModel(application: Application) : AndroidViewModel(application) {
     private val _verificationId = MutableStateFlow<String?>(null)
     val verificationId: StateFlow<String?> = _verificationId.asStateFlow()
     private var resendToken: PhoneAuthProvider.ForceResendingToken? = null
+    private var otpFailedAttempts: Int = 0
 
     private val _isAuthBusy = MutableStateFlow(false)
     val isAuthBusy: StateFlow<Boolean> = _isAuthBusy.asStateFlow()
@@ -572,6 +573,7 @@ class RabtaViewModel(application: Application) : AndroidViewModel(application) {
                 is PhoneOtpSendOutcome.CodeSent -> {
                     _verificationId.value = outcome.verificationId
                     resendToken = outcome.resendToken
+                    otpFailedAttempts = 0
                     regOtp.value = ""
                     _currentScreen.value = Screen.OTP_VERIFICATION
                 }
@@ -609,6 +611,7 @@ class RabtaViewModel(application: Application) : AndroidViewModel(application) {
                 is PhoneOtpSendOutcome.CodeSent -> {
                     _verificationId.value = outcome.verificationId
                     resendToken = outcome.resendToken
+                    otpFailedAttempts = 0
                 }
                 is PhoneOtpSendOutcome.AutoVerified -> {
                     viewModelScope.launch {
@@ -637,12 +640,29 @@ class RabtaViewModel(application: Application) : AndroidViewModel(application) {
             val result = RabtaAuthManager.verifyPhoneOtpCode(vid, smsCode, firebaseAuth)
             _isAuthBusy.value = false
             result.onSuccess { user ->
-                if (user.phoneNumber.isNullOrBlank()) {
+                val expectedPhone = RabtaAuthManager.formatE164PhoneNumber(
+                    regCountry.value.dialCode, regPhoneNumber.value
+                )
+                if (user.phoneNumber.isNullOrBlank() ||
+                    (expectedPhone != null && user.phoneNumber != expectedPhone)
+                ) {
+                    // Session does not belong to the number that was entered:
+                    // never open the app on it.
                     auth.signOut(); _currentFirebaseUser.value = null
-                    _authErrorMessage.value = "Phone verification did not complete. Please request a new code."
-                } else handleFirebaseAuthSuccess(user)
+                    _authErrorMessage.value =
+                        "Phone verification did not complete for this number. Please request a new SMS code."
+                } else {
+                    otpFailedAttempts = 0
+                    handleFirebaseAuthSuccess(user)
+                }
             }.onFailure { err ->
-                _authErrorMessage.value = err.localizedMessage ?: "Invalid or expired verification code."
+                otpFailedAttempts++
+                _authErrorMessage.value = if (otpFailedAttempts >= 5) {
+                    _verificationId.value = null
+                    "Too many wrong codes. Please tap Resend SMS Code and enter the new code from SMS."
+                } else {
+                    err.localizedMessage ?: "Invalid or expired verification code."
+                }
             }
         }
     }

@@ -228,7 +228,7 @@ fun AboutScreen(
                 AboutInfoCard(
                     icon = Icons.Outlined.Gavel,
                     title = "Legal & Platform Independence",
-                    body = "RABTA (رابطہ) is an independently developed communication platform built with modern Android Jetpack Compose and Room SQLite FTS4. Standard carrier & data charges may apply."
+                    body = "RABTA (رابطہ) is an independently developed communication platform built with modern Android Jetpack Compose and fast offline search. Standard carrier & data charges may apply."
                 )
             }
 

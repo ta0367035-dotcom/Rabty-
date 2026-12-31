@@ -126,11 +126,15 @@ fun ChatsScreen(
                                     Icon(Icons.Default.Close, contentDescription = "Clear")
                                 }
                             } else {
-                                TextButton(
+                                IconButton(
                                     onClick = { viewModel.navigateTo(Screen.SEARCH) },
-                                    modifier = Modifier.testTag("btn_open_fts_search")
+                                    modifier = Modifier.testTag("btn_open_search")
                                 ) {
-                                    Text("FTS", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = RabtaGreenPrimary)
+                                    Icon(
+                                        Icons.Default.ManageSearch,
+                                        contentDescription = "Search all chats",
+                                        tint = RabtaGreenPrimary
+                                    )
                                 }
                             }
                         },

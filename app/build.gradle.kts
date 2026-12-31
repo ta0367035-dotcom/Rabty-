@@ -19,8 +19,8 @@ android {
     applicationId = "com.aistudio.rabta.chat"
     minSdk = 24
     targetSdk = 36
-    versionCode = 50003
-    versionName = "5.0.3"
+    versionCode = 50004
+    versionName = "5.0.4"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

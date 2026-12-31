@@ -112,7 +112,7 @@ fun SearchScreen(
                             Icon(Icons.Default.ManageSearch, contentDescription = null, tint = RabtaGreenPrimary, modifier = Modifier.size(28.dp))
                             Spacer(modifier = Modifier.width(12.dp))
                             Column {
-                                Text("SQLite FTS4 Instant Search", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                Text("Search", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                                 Text(
                                     "Search contacts, phone numbers, direct chats, groups, and full message histories offline.",
                                     fontSize = 12.sp,

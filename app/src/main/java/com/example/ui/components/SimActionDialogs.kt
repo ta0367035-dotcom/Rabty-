@@ -72,12 +72,19 @@ fun UnifiedSimCallSmsBottomSheet(
             ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
         )
     }
+    var hasCallPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+        )
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         hasSmsPermission = results[Manifest.permission.SEND_SMS] == true ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
+        hasCallPermission = results[Manifest.permission.CALL_PHONE] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
         viewModel.refreshSimDetection()
         statusBanner = if (hasSmsPermission || results[Manifest.permission.READ_PHONE_STATE] == true) {
             "SIM & telecom permissions updated."
@@ -278,7 +285,7 @@ fun UnifiedSimCallSmsBottomSheet(
                 fontSize = 13.sp
             )
 
-            if (!simDetection.hasPhoneStatePermission || (mode == RabtaViewModel.SimActionMode.SMS && !hasSmsPermission)) {
+            if (!simDetection.hasPhoneStatePermission || (mode == RabtaViewModel.SimActionMode.SMS && !hasSmsPermission) || (mode == RabtaViewModel.SimActionMode.CALL && !hasCallPermission)) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = accentColor.copy(alpha = 0.08f),
@@ -286,10 +293,13 @@ fun UnifiedSimCallSmsBottomSheet(
                 ) {
                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = if (!simDetection.hasPhoneStatePermission) {
-                                "Allow Phone permission to detect active SIM 1 / SIM 2 carriers."
-                            } else {
-                                "Grant Direct SMS permission to send without leaving Rabta."
+                            text = when {
+                                !simDetection.hasPhoneStatePermission ->
+                                    "Allow Phone permission to detect active SIM 1 / SIM 2 carriers."
+                                mode == RabtaViewModel.SimActionMode.CALL ->
+                                    "Allow Call permission so Rabta places the SIM call directly, without opening the dialer."
+                                else ->
+                                    "Grant Direct SMS permission to send without leaving Rabta."
                             },
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
